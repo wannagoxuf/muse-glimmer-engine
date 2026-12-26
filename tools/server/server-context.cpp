@@ -6225,9 +6225,19 @@ private:
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
+        // [gap-probe2] decode() 内部分段：static 开关与批循环一致（同 env）
+        static const int g_gap_probe2 = getenv("GLIMMER_GAP_PROBE") ? atoi(getenv("GLIMMER_GAP_PROBE")) : 0;
+        int64_t g_d0 = 0, g_d1 = 0, g_y0 = 0, g_y1 = 0, g_a0 = 0, g_a1 = 0, g_b0 = 0, g_b1 = 0;
+        int64_t g_s0 = 0, g_s1 = 0, g_i0 = 0, g_i1 = 0, g_k0 = 0, g_k1 = 0;
+        if (g_gap_probe2) {
+            g_d0 = ggml_time_us();
+        }
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
+        if (g_gap_probe2) {
+            g_d1 = ggml_time_us();
+        }
 
         if (batch.size() == 0) {
             SRV_WRN("%s", "no tokens to decode\n");
@@ -6260,13 +6270,22 @@ private:
         int ret = 0;
         bool injected  = false;
         bool inject_ok = true;
+        if (g_gap_probe2) {
+            g_y0 = ggml_time_us();
+        }
         queue_tasks.yield_to_queue([&]() {
             static const char * lp_n[] = { "tgt+inj_other", "tgt+inj_n08", "tgt+inj_n16", "tgt+inj_n24", "tgt+inj_n32" };
             const int n_view = batch.view.size();
             ggml_lprof_scope lp_size("srv", lp_n[n_view % 8 == 0 && n_view <= 32 ? n_view/8 : 0]);
             ggml_lprof_scope lp("srv", "2a_tgt_process");
             ggml_lprof_since("4_process");
+            if (g_gap_probe2) {
+                g_a0 = ggml_time_us();
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (g_gap_probe2) {
+                g_a1 = ggml_time_us();
+            }
             lp.end();
             // Queue the draft injection of a speculative step before waiting for the target.
             // The GPU runs it while the CPU samples.
@@ -6276,10 +6295,19 @@ private:
                 inject_ok = common_speculative_process(spec.get(), batch.view);
             }
             ggml_lprof_scope lp2("srv", "2b_tgt_sync");
+            if (g_gap_probe2) {
+                g_b0 = ggml_time_us();
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
+            if (g_gap_probe2) {
+                g_b1 = ggml_time_us();
+            }
         });
+        if (g_gap_probe2) {
+            g_y1 = ggml_time_us();
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -6368,10 +6396,19 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            if (g_gap_probe2) {
+                g_s0 = ggml_time_us();
+            }
             bool ok = inject_ok;
             if (!injected) queue_tasks.yield_to_queue([&]() {
+                if (g_gap_probe2) {
+                    g_i0 = ggml_time_us();
+                }
                 ggml_lprof_scope lp("srv", "3_inject");
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (g_gap_probe2) {
+                    g_i1 = ggml_time_us();
+                }
             });
 
             if (!ok) {
@@ -6380,6 +6417,11 @@ private:
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
             }
+        }
+
+        if (g_gap_probe2) {
+            g_s1 = ggml_time_us();
+            g_k0 = ggml_time_us();
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
@@ -6405,6 +6447,13 @@ private:
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }
+        }
+        if (g_gap_probe2) {
+            g_k1 = ggml_time_us();
+            fprintf(stderr, "[gap2] off=%d n_view=%d dpre=%.2f yq=%.2f(tgt=%.2f sync=%.2f) spec=%.2f(inj=%.2f) kids=%.2f total=%.2f ms\n",
+                    off, (int) batch.view.size(),
+                    (g_d1 - g_d0)/1e3, (g_y1 - g_y0)/1e3, (g_a1 - g_a0)/1e3, (g_b1 - g_b0)/1e3,
+                    (g_s1 - g_s0)/1e3, (g_i1 - g_i0)/1e3, (g_k1 - g_k0)/1e3, (g_k1 - g_d0)/1e3);
         }
 
         return true;
