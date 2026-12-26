@@ -2924,7 +2924,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // The injection of the few rows of a speculative step is queued right behind the target pass that computes them.
     // ev_layer_inp_written also covers the output copies, so the shared compute buffers are free when it starts.
-    const bool inject_queued = has_embd_row && (ggml_draftopt() & 32) && n_tokens_all <= 64 &&
+    // [M31] bit64: queued (device-side wait) also for large injection batches (prefill escort).
+    // CUDA only (checked below); the host-side sync would stall the CPU for the whole target
+    // forward (measured 276-1400 ms per batch at large n_kv).
+    const bool inject_queued = has_embd_row && (ggml_draftopt() & 32) &&
+        ((ggml_draftopt() & 64) || n_tokens_all <= 64) &&
         cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
         strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
 
