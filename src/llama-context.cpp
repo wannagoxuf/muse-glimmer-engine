@@ -2933,6 +2933,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ((ggml_draftopt() & 64) || n_tokens_all <= 64) &&
         cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
         strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
+    if (g_gp3.on && has_embd_row) {
+        static int g_q_n = 0;
+        if (g_q_n++ < 3) {
+            fprintf(stderr, "[qdbg] n=%d dopt=%d b32=%d b64=%d nover64=%d co_eq_parent=%d written=%d devname=%d queued=%d evrec=%d\n",
+                    (int) n_tokens_all, ggml_draftopt(), !!(ggml_draftopt() & 32), !!(ggml_draftopt() & 64),
+                    (int) (((ggml_draftopt() & 64)) || n_tokens_all <= 64),
+                    (int) (cparams.ctx_other == ctx_parent),
+                    cparams.ctx_other ? (int) (cparams.ctx_other->ev_layer_inp_written != nullptr) : -1,
+                    cparams.ctx_other ? strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) : -2,
+                    (int) inject_queued,
+                    (int) ev_layer_inp_read_recorded);
+        }
+    }
 
     sched_reserve(!inject_queued);
     if (g_gp3.on) {
