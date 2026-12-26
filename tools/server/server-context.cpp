@@ -4819,15 +4819,17 @@ private:
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             const int64_t t_gap0 = g_gap_probe ? ggml_time_us() : 0;
+            int64_t t_gap1 = 0;
+            int64_t t_gap2 = 0;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 ggml_lprof_since("3_loop");
                 batch.render(off, n_tokens);
-                const int64_t t_gap1 = g_gap_probe ? ggml_time_us() : 0;
+                t_gap1 = g_gap_probe ? ggml_time_us() : 0;
                 bool ok = decode(n_batch, off);
-                const int64_t t_gap2 = g_gap_probe ? ggml_time_us() : 0;
+                t_gap2 = g_gap_probe ? ggml_time_us() : 0;
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
