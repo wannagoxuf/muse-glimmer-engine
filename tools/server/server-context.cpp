@@ -1449,16 +1449,20 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // keeps the prompts for the next start, the idle slots included
+    // keeps the prompts for the next start: every slot is flushed, the idle ones and the ones still
+    // marked processing alike (by the time this runs the loop is stopped and the pool data is intact
+    // - dropping a slot here means a full recompute of its session on the next start)
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
+            if (slot.prompt.tokens.empty()) {
+                continue;
             }
+            const bool saved = slot.prompt_save(*prompt_cache);
+            SLT_INF(slot, "flush: %d prompt tokens -> %s\n", (int) slot.prompt.tokens.size(), saved ? "cached" : "NOT cached");
         }
 
         prompt_cache->flush_to_disk();
@@ -2029,7 +2033,8 @@ private:
                 const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft),
+                        server_prompt_cache_disk_compat_legacy(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }

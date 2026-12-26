@@ -168,8 +168,8 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & compat_legacy, size_t limit_size, bool has_mtmd)
+        : dir(dir), compat(compat), compat_legacy(compat_legacy), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
         return;
@@ -216,7 +216,9 @@ void server_prompt_cache_disk::refresh() {
         entry.size   = size_file;
         entry.t_used = file.last_write_time(ec);
 
-        if (string_starts_with(name, compat + "-")) {
+        // both the current signature and the pre-12-26 one (files written through the very same
+        // paths before the directory prefix was dropped from the signature)
+        if (string_starts_with(name, compat + "-") || string_starts_with(name, compat_legacy + "-")) {
             const auto it = std::find_if(known.begin(), known.end(), [&entry](const auto & cur) {
                 return cur.name == entry.name && cur.size == entry.size;
             });
@@ -228,7 +230,7 @@ void server_prompt_cache_disk::refresh() {
             } else {
                 try {
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, compat, has_mtmd, entry);
+                    read_header(in, name.substr(0, 16), has_mtmd, entry);
                 } catch (const std::ios_base::failure & e) {
                     SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
                 } catch (const std::bad_alloc & e) {
@@ -596,15 +598,23 @@ static void compat_add(std::string & buf, const std::string & value) {
     buf += value;
 }
 
-// a file is known by its path, size and time, reading a model to hash it takes too long
-static void compat_add_file(std::string & buf, const std::string & path) {
+// a file is known by its name, size and time, reading a model to hash it takes too long.
+// the directory prefix is deliberately left out of the current signature: reaching the same files
+// through another path (a moved models directory, a symlinked prod root) must not invalidate the
+// on-disk cache. full_paths = true gives the pre-12-26 signature, so the caches written before the
+// change (same files reached through the same paths) stay readable.
+static void compat_add_file_impl(std::string & buf, const std::string & path, bool full_paths) {
     std::error_code ec;
-    compat_add(buf, path);
+    compat_add(buf, path.empty() ? std::string() : (full_paths ? path : fs::path(path).filename().string()));
     compat_add(buf, (uint64_t) (path.empty() ? 0 : fs::file_size(path, ec)));
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+static void compat_add_file(std::string & buf, const std::string & path) {
+    compat_add_file_impl(buf, path, false);
+}
+
+static std::string server_prompt_cache_disk_compat_impl(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft, bool full_paths) {
     std::string buf;
 
     compat_add(buf, id_tgt);
@@ -621,12 +631,12 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     }
 
     for (const auto & lora : params.lora_adapters) {
-        compat_add_file(buf, lora.path);
+        compat_add_file_impl(buf, lora.path, full_paths);
         compat_add(buf, lora.scale);
     }
 
     for (const auto & cvec : params.control_vectors) {
-        compat_add_file(buf, cvec.fname);
+        compat_add_file_impl(buf, cvec.fname, full_paths);
         compat_add(buf, cvec.strength);
     }
     compat_add(buf, params.control_vector_layer_start);
@@ -635,6 +645,16 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     compat_add(buf, (uint8_t) params.swa_full);
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
+}
+
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+    return server_prompt_cache_disk_compat_impl(params, id_tgt, id_dft, false);
+}
+
+// the signature the files were written with before the path was dropped from it; those files stay
+// readable as long as they were made with these parameters through these very paths
+std::string server_prompt_cache_disk_compat_legacy(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+    return server_prompt_cache_disk_compat_impl(params, id_tgt, id_dft, true);
 }
 
 //
@@ -745,16 +765,32 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (disk) {
-        disk->save(state);
-    }
+bool server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+    return disk && disk->save(state);
 }
 
+// [flush-report] shutdown must never silently drop a state: every entry is accounted for in the log,
+// a lost archive means a full recompute of its session on the next start.
 void server_prompt_cache::flush_to_disk() {
+    size_t n_saved = 0;
+    size_t n_tokens = 0;
+
     for (const auto & state : states) {
-        save_to_disk(state);
+        if (state.prompt.tokens.empty()) {
+            SRV_WRN(" - flush: empty state, skipping (data.main = %.3f MiB)\n", state.data.main.size() / (1024.0 * 1024.0));
+            continue;
+        }
+        if (save_to_disk(state)) {
+            n_saved++;
+            n_tokens += state.prompt.tokens.size();
+        } else {
+            SRV_WRN(" - flush: state with %zu tokens was NOT saved to disk\n", state.prompt.tokens.size());
+        }
     }
+
+    SRV_INF("flush: %zu/%zu prompt states (%zu tokens) are on disk\n", n_saved, states.size(), n_tokens);
+
+    return n_saved == states.size();
 }
 
 void server_prompt_cache::pop_oldest() {

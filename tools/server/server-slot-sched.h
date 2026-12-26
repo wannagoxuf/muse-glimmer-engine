@@ -107,8 +107,10 @@ struct server_prompt_cache_disk_entry {
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
+    // compat_legacy: the pre-12-26 signature, files with this prefix are read too (see compat_add_file_impl)
     // limit_size: in bytes, 0 = no limit
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd);
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & compat_legacy,
+            size_t limit_size, bool has_mtmd);
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
@@ -153,6 +155,7 @@ private:
 
     std::filesystem::path dir;
     std::string compat;
+    std::string compat_legacy; // the pre-12-26 signature, files with this prefix are read too
     size_t limit_size;
     bool has_mtmd;
 
@@ -167,6 +170,9 @@ private:
 
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+
+// the pre-12-26 signature (full paths); files written with it through the same paths stay readable
+std::string server_prompt_cache_disk_compat_legacy(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
@@ -206,10 +212,10 @@ struct server_prompt_cache {
     void update();
 
     // saves all the states to disk, they stay in the RAM
-    void flush_to_disk();
+    bool flush_to_disk();   // returns true when every state is on disk (see the flush log lines)
 
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
+    bool save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
 };
