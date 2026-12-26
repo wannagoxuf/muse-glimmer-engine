@@ -428,13 +428,22 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        const int64_t t_alloc0 = ggml_time_us();
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
+        const int64_t t_tgt0 = ggml_time_us();
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const int64_t t_dft0 = ggml_time_us();
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        static const bool probe = [] { const char * e = getenv("GLIMMER_CKPT_PROBE"); return e && atoi(e) != 0; }();
+        if (probe) {
+            fprintf(stderr, "[ckpt] PROMPTSAVE slot=%d n_tokens=%zu alloc=%.1f ms get-tgt=%.1f ms (%.1f MiB) get-dft=%.1f ms (%.1f MiB) total=%.1f ms\n",
+                    id, (size_t) prompt.tokens.size(), (t_tgt0 - t_alloc0) / 1000.0, (t_dft0 - t_tgt0) / 1000.0, cur_size_tgt / 1048576.0,
+                    (ggml_time_us() - t_dft0) / 1000.0, cur_size_dft / 1048576.0, (ggml_time_us() - t_start) / 1000.0);
+        }
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();

@@ -816,6 +816,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+    const int64_t t_load0 = ggml_time_us();
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
@@ -836,6 +837,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
+        int64_t t_tgt0 = 0;
+        int64_t t_dft0 = 0;
 
         const bool has_draft_state = !it_best->data.drft.empty();
         if (has_draft_state != (ctx_dft != nullptr)) {
@@ -848,7 +851,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
+            t_tgt0 = ggml_time_us();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            t_dft0 = ggml_time_us();
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
 
@@ -868,6 +873,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     return false;
                 }
             }
+        }
+
+        static const bool probe = [] { const char * e = getenv("GLIMMER_CKPT_PROBE"); return e && atoi(e) != 0; }();
+        if (probe) {
+            fprintf(stderr, "[ckpt] PROMPTLOAD slot=%d lcp=%d n_tokens=%zu find=%.1f ms set-tgt=%.1f ms (%.1f MiB) set-dft=%.1f ms (%.1f MiB)\n",
+                    id_slot, lcp_best, (size_t) it_best->prompt.tokens.size(), (t_tgt0 - t_load0) / 1000.0, (t_dft0 - t_tgt0) / 1000.0,
+                    it_best->data.main.size() / 1048576.0, (ggml_time_us() - t_dft0) / 1000.0, it_best->data.drft.size() / 1048576.0);
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
