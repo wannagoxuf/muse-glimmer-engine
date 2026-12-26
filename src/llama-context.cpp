@@ -4161,9 +4161,11 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
     }
 
-    if (const auto * memory = ctx->get_memory()) {
-        memory->state_write(io, 0);
-    }
+    // [no-recompute] do NOT fold the KV cache runtime state into the compat id (upstream #34199
+    // added this state_write). It changes with every request, which invalidates every disk cache
+    // file after each restart - and even after each request - so the disk prompt cache could never
+    // be read back and sessions recomputed from scratch. The config fingerprint above
+    // (version/arch/ctx_type/rope layout) is the real compatibility contract.
     return io.hash;
 }
 
