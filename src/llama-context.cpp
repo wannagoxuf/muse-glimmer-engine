@@ -2948,7 +2948,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ((ggml_draftopt() & 64) || n_tokens_all <= 64) &&
         cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
         strstr(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA") != nullptr;
-    const bool inject_queued_meta = inject_queued && has_embd_row &&
+    const bool inject_queued_meta = has_embd_row && (ggml_draftopt() & 32) &&
+        ((ggml_draftopt() & 64) || n_tokens_all <= 64) &&
+        cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
         strstr(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "Meta") != nullptr;
     const bool inject_queued_eff = inject_queued || inject_queued_meta;
     if (g_gp3.on && has_embd_row) {
@@ -3080,9 +3082,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
-            if (inject_queued && ev_local_backend) {
+            if (inject_queued_eff && ev_local_backend) {
                 ggml_backend_event_wait(ev_local_backend, inject_src->ev_layer_inp_written.get());
-            } else if (inject_queued) {
+            } else if (inject_queued_eff) {
                 ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
             } else {
                 ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());

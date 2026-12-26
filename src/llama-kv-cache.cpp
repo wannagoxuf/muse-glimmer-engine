@@ -2418,6 +2418,8 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
 
     // the cell of every mask column: the same list the host path fills
     cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), (int32_t *) attn_mask.rows->data, n_rows);
+    static const int g_mt_probe = getenv("GLIMMER_GAP_PROBE") ? atoi(getenv("GLIMMER_GAP_PROBE")) : 0;
+    const int64_t g_mt_rows = g_mt_probe ? ggml_time_us() : 0;
 
     int32_t * a = (int32_t *) attn_mask.gpu_raw->data;
 
@@ -2439,6 +2441,8 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
             ay[c] = ext.y;
         }
     }
+
+    const int64_t g_mt_pos = g_mt_probe ? ggml_time_us() : 0;
 
     // the first token of each sequence (dspark draft blocks share the mask row of their sequence's first token)
     uint32_t seq_first[LLAMA_MAX_SEQ];
@@ -2499,6 +2503,8 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
         }
     }
 
+    const int64_t g_mt_mid = g_mt_probe ? ggml_time_us() : 0;
+
     // per sequence of the batch: the occupancy bitset of its cells (bit c set when cell c carries the sequence)
     uint32_t * seqs = (uint32_t *) attn_mask.gpu_seqs->data;
     std::fill(seqs, seqs + n_seqs*n_words, 0u);
@@ -2510,6 +2516,14 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
                 bits[c >> 5] |= 1u << (c & 31);
             }
         }
+    }
+
+    const int64_t g_mt_end = g_mt_probe ? ggml_time_us() : 0;
+    if (g_mt_probe) {
+        fprintf(stderr, "[masktab] n_kv=%d n_tok=%d rows=%.2f pos=%.2f mid=%.2f seqs=%.2f ms\n",
+                (int) n_kv, (int) n_tokens,
+                (g_mt_rows - t_start)/1e3, (g_mt_pos - g_mt_rows)/1e3,
+                (g_mt_mid - g_mt_pos)/1e3, (g_mt_end - g_mt_mid)/1e3);
     }
 
     if (llama_mask_verify_on()) {
