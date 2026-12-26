@@ -547,7 +547,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
-        const auto header = read_header(in, compat, has_mtmd, cur);
+        const auto header = read_header(in, it->name.substr(0, 16), has_mtmd, cur);
 
         res.prompt.tokens = std::move(cur.tokens);
 
