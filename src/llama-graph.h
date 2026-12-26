@@ -405,12 +405,13 @@ struct llm_attn_mask {
     ggml_tensor * tree = nullptr; // I32, input of ggml_tree_mask if raw is expanded on the device
     uint32_t      n_kv = 0;
 
-    // M25 B1: when raw is the output of ggml_attn_mask_build (expanded on the device), these are the
-    //   small host inputs of the builder: [n_kv + 4*n_tokens] I32 (cell positions + per-token info)
-    //   and the per-sequence occupancy bitsets. Set only when the build gate at build_attn_inp_attn_mask
-    //   passes; set_input_attn_mask fills them instead of the full F16 mask.
-    ggml_tensor * gpu_raw = nullptr; // I32 [n_kv + 4*n_tokens]
+    // M25 B1: when raw is the output of ggml_attn_mask_build (expanded on the device over rows), these
+    //   are the small host inputs of the builder (layout contract in ggml.h): the cell table and the
+    //   per-sequence occupancy bitsets. Set only when the build gate at build_attn_inp_attn_mask passes;
+    //   set_input_attn_mask_gpu fills them instead of the full F16 mask.
+    ggml_tensor * gpu_raw = nullptr;  // I32 [n_kv*(1 + 2*is_2d) + n_seqs_unq + 2*n_tokens*(1 + is_2d)]
     ggml_tensor * gpu_seqs = nullptr; // I32 [n_seqs_unq * ceil(n_kv/32)]
+    int32_t      gpu_flags = 0;       // the flags baked into ggml_attn_mask_build, see llm_graph_mask_flags
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;

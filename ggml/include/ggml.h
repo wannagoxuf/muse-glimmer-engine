@@ -2604,22 +2604,27 @@ extern "C" {
             int64_t               n_tokens,
             int32_t               n_swa);
 
-    // KQ mask of a prefill batch, expanded on the device from a small cell-layout table
+    // KQ mask of a batch over K/V row lists, expanded on the device from a small cell-layout table
     // (the M25 B1 path: the CPU no longer fills and uploads the full F16 mask).
-    //   a [n_kv + 4*n_tokens] I32: the position of every cell (-1: empty), then per token
-    //     [pos, seq_pos_min, seq_idx, pad] where seq_idx indexes the occupancy bitset of
-    //     the token's sequence in cell_seq
-    //   cell_seq [n_seqs_unq * ((n_kv + 31)/32)] I32: one occupancy bitset per unique sequence
-    //     (bit c set when cell c carries the sequence)
-    //   result [n_kv, n_tokens, 1, 1] F16: 0 where the token sees the cell, -INF elsewhere
-    // op_params: 0 = n_swa, 1 = swa_type, 2 = flags (bit 0: causal, bit 1: non_causal SWA_FULL)
+    //   rows     [n_rows, n_slices] I32: the cell of every mask column per slice (negative: padding)
+    //   a        I32, the cell table: [n_kv] position of every cell (-1: empty); when flags bit 1 (M-RoPE 2D)
+    //              [n_kv] x then [n_kv] y of every cell; then [n_seqs] min position of every sequence of the
+    //              batch; then [n_tokens] x 2: position of the token, index of its sequence among the
+    //              sequences of the batch; when flags bit 1 again [n_tokens] x 2: x then y of the token
+    //   cell_seq [n_seqs * ((n_kv + 31)/32)] I32: one occupancy bitset per sequence of the batch
+    //              (bit c set when cell c carries the sequence)
+    //   result [n_rows, n_tokens/n_slices, 1, n_slices] F16: 0 where the token sees the column, -INF elsewhere
+    // op_params: 0 = n_kv, 1 = n_tokens, 2 = n_seqs, 3 = n_swa, 4 = swa_type,
+    //            5 = flags (bit 0: causal, bit 1: M-RoPE 2D, bit 2: non-causal SWA_FULL,
+    //            bit 3: every slice holds the cells of a single sequence, the bitsets are not read)
     GGML_API struct ggml_tensor * ggml_attn_mask_build(
             struct ggml_context * ctx,
+            struct ggml_tensor  * rows,
             struct ggml_tensor  * a,
             struct ggml_tensor  * cell_seq,
             int64_t               n_kv,
             int64_t               n_tokens,
-            int64_t               n_seqs_unq,
+            int64_t               n_seqs,
             int32_t               n_swa,
             int32_t               swa_type,
             int32_t               flags);

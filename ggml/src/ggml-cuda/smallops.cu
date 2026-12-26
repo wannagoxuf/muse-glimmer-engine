@@ -475,59 +475,146 @@ void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     CUDA_CHECK(cudaGetLastError());
 }
 
-// M25 B1: expand the KQ mask of a prefill batch on the device from the small cell-layout table
-// (see ggml_attn_mask_build in ggml.c). The predicate is a verbatim port of the per-cell check in
-// set_input_attn_mask_impl (llama-kv-cache.cpp): empty cell / foreign sequence / causal / SWA.
-// The gate at the llama-graph call site restricts the op to the forms the kernel implements:
-//   n_stream == 1, !alibi, !is_2d (M-RoPE 2D), swa_type STANDARD (the window fast path),
-//   non_causal_type != SWA_FULL, !block_uniform.
+// KQ mask over K/V row lists, expanded on the device from the small cell-layout table (see
+// ggml_attn_mask_build in ggml.c). The predicate is a verbatim port of the per-cell check in
+// set_input_attn_mask_impl (llama-kv-cache.cpp): padding / empty cell / foreign sequence / causal /
+// M-RoPE 2D tie-break / SWA. The gate at the llama-graph call site keeps the host path for the forms
+// the kernel does not implement: draft trees, attention scopes, alibi.
+// A block owns 256 mask columns of one slice and loops over the tokens: the per-column cell data is
+// gathered once into shared memory, and every token writes its 256 columns contiguously.
+// swa_type follows enum llama_swa_type: 0 NONE, 1 STANDARD, 2 CHUNKED, 3 SYMMETRIC.
+static __device__ __forceinline__ bool smallops_masked_swa(const int n_swa, const int swa_type, const int p0, const int p1) {
+    switch (swa_type) {
+        case 1:
+            return p1 - p0 >= n_swa;
+        case 2:
+            return p0 < (p1 / n_swa) * n_swa;
+        case 3: {
+            const int half_n_swa = n_swa / 2;
+            const int pos_diff   = p1 - p0;
+
+            return pos_diff < -half_n_swa || pos_diff > half_n_swa;
+        }
+        default:
+            return false;
+    }
+}
+
+template<int TPB, int TM>
 static __global__ void smallops_attn_mask_build(
-        const int * __restrict__ pos,         // [n_kv] cell position (-1: empty), then 4 ints per token
-        const unsigned int * __restrict__ cell_seq, // [n_seqs*ceil(n_kv/32)] occupancy bitsets, 32 bits per word
+        const int * __restrict__ rows,               // [n_rows, n_slices]
+        const int * __restrict__ a,                  // cell table, see ggml_attn_mask_build
+        const unsigned int * __restrict__ cell_seq,  // [n_seqs*n_words] occupancy bitsets
         half * __restrict__ out,
-        const int64_t ld,
-        const int n_kv,
-        const int n_tokens,
-        const int n_seqs,
-        const int n_swa,
-        const int swa_type,                   // 0 NONE, 1 STANDARD, 2 CHUNKED, 3 SYMMETRIC
-        const int causal) {
-    const int c = blockIdx.x*blockDim.x + threadIdx.x;
-    const int i = blockIdx.y;
-    if (c >= n_kv || i >= n_tokens) {
-        return;
+        const int ld,                                // elements per mask row
+        const int n_rows,
+        const int n_tps,                             // tokens per slice
+        const int n_words,                           // words per occupancy bitset
+        const int off_x, const int off_y, const int off_posmin, const int off_tok, const int off_tok2d,
+        const int n_swa, const int swa_type, const int flags) {
+    __shared__ int s_j[TPB];
+    __shared__ int s_p0[TPB];
+    __shared__ int s_x[TPB];
+    __shared__ int s_y[TPB];
+
+    const int  tx      = threadIdx.x;
+    const int  c       = blockIdx.x*TPB + tx;
+    const int  s       = blockIdx.z;
+    const bool is_2d   = (flags & 2) != 0;
+    const bool causal  = (flags & 1) != 0;
+    const bool swa_full = (flags & 4) != 0;
+    const bool single   = (flags & 8) != 0;
+
+    int j = -1;
+    if (c < n_rows) {
+        j = rows[s*n_rows + c];
     }
+    const bool live = j >= 0 && a[j] >= 0;   // not padding, not an empty cell
 
-    const int4 * tok = (const int4 *) (pos + n_kv);
-    const int4 t = tok[i]; // pos, seq_pos_min, seq_idx, pad
+    s_j[tx]  = live ? j : -1;
+    s_p0[tx] = live ? a[j] : -1;
+    s_x[tx]  = live && is_2d ? a[off_x + j] : 0;
+    s_y[tx]  = live && is_2d ? a[off_y + j] : 0;
+    __syncthreads();
 
-    half result = 0.0f;
+    for (int t = 0; t < TM; ++t) {
+        const int ii = blockIdx.y*TM + t;
+        if (ii >= n_tps) {
+            break;
+        }
+        const int i = s*n_tps + ii;
 
-    if (pos[c] < 0 || !(cell_seq[t.z*((n_kv + 31)/32) + (c >> 5)] & (1u << (c & 31)))) {
-        result = -INFINITY;
-    } else if (causal && pos[c] > t.x) {
-        result = -INFINITY;
-    } else if (swa_type == 1 && t.x - pos[c] >= n_swa) {
-        // LLAMA_SWA_TYPE_STANDARD (the only window type the gate allows)
-        result = -INFINITY;
+        // the token's data: read at the same address by the whole block
+        const int p1     = a[off_tok + 2*i];
+        const int su     = a[off_tok + 2*i + 1];
+        const int posmin = a[off_posmin + su];
+        const int ox     = is_2d ? a[off_tok2d + 2*i]     : 0;
+        const int oy     = is_2d ? a[off_tok2d + 2*i + 1] : 0;
+
+        half result = 0.0f;
+
+        const int cj = s_j[tx];
+        if (cj < 0) {
+            result = -INFINITY;                                     // padding or empty cell
+        } else if (!single && !((cell_seq[su*n_words + (cj >> 5)] >> (cj & 31)) & 1u)) {
+            result = -INFINITY;                                     // the token's sequence does not carry the cell
+        } else {
+            const int p0 = s_p0[tx];
+            bool keep = true;
+            if (causal) {
+                if (p0 > p1) {
+                    keep = false;
+                } else if (is_2d && p0 == p1) {
+                    // M-RoPE causal mask: llama_kv_cell_ext::is_2d_gt(x, y)
+                    const int y = s_y[tx];
+                    const int x = s_x[tx];
+                    keep = !((y > oy) || (y == oy && x > ox));
+                }
+            }
+            if (keep && swa_type != 0) {
+                const bool in_span = !causal && swa_full && p0 >= posmin;
+                if (!in_span && smallops_masked_swa(n_swa, swa_type, p0, p1)) {
+                    keep = false;
+                }
+            }
+            if (!keep) {
+                result = -INFINITY;
+            }
+        }
+
+        if (c < n_rows) {
+            out[(int64_t) i*ld + c] = result;
+        }
     }
-
-    out[(int64_t) i*ld + c] = result;
 }
 
 void ggml_cuda_op_attn_mask_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const int n_kv     = dst->ne[0];
-    const int n_tokens = dst->ne[1];
-    // n_seqs is not stored in the op: recover it from the cell_seq table length
-    const int n_seqs   = (int) (dst->src[1]->ne[0] / ((n_kv + 31)/32));
+    const int n_rows   = (int) dst->ne[0];
+    const int n_tps    = (int) dst->ne[1];
+    const int n_slices = (int) dst->ne[3];
+    const int n_kv     = ggml_get_op_params_i32(dst, 0);
+    const int n_tokens = ggml_get_op_params_i32(dst, 1);
+    const int n_seqs   = ggml_get_op_params_i32(dst, 2);
+    const bool is_2d   = (ggml_get_op_params_i32(dst, 5) & 2) != 0;
+    const int n_words  = (n_kv + 31) / 32;
 
-    smallops_attn_mask_build<<<dim3((n_kv + 255)/256, n_tokens), 256, 0, ctx.stream()>>>(
+    const int off_x      = n_kv;
+    const int off_y      = n_kv * 2;
+    const int off_posmin = n_kv * (1 + 2 * is_2d);
+    const int off_tok    = off_posmin + n_seqs;
+    const int off_tok2d  = off_tok + 2 * n_tokens;
+
+    constexpr int TPB = 256;
+    constexpr int TM  = 32;
+
+    smallops_attn_mask_build<TPB, TM><<<dim3((n_rows + TPB - 1) / TPB, (n_tps + TM - 1) / TM, n_slices), TPB, 0, ctx.stream()>>>(
         (const int *) dst->src[0]->data,
-        (const unsigned int *) dst->src[1]->data,
+        (const int *) dst->src[1]->data,
+        (const unsigned int *) dst->src[2]->data,
         (half *) dst->data,
-        dst->nb[1]/sizeof(half), n_kv, n_tokens, n_seqs,
-        ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1),
-        (ggml_get_op_params_i32(dst, 2) & 1) ? 1 : 0);
+        (int) (dst->nb[1] / sizeof(half)), n_rows, n_tps, n_words,
+        off_x, off_y, off_posmin, off_tok, off_tok2d,
+        ggml_get_op_params_i32(dst, 3), ggml_get_op_params_i32(dst, 4), ggml_get_op_params_i32(dst, 5));
     CUDA_CHECK(cudaGetLastError());
 }
 

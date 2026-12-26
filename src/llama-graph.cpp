@@ -31,10 +31,50 @@
 
 // M25 B1: expand the KQ mask on the device (GGML_OP_ATTN_MASK_BUILD) instead of filling it on the
 // CPU and uploading it. Default off; the gate at build_attn_inp_attn_mask restricts the op to the
-// forms the CUDA kernel implements (single stream, no alibi, no M-RoPE 2D, STANDARD SWA window).
+// forms the CUDA kernel implements (flash attention over K/V row lists, no draft tree, no attention
+// scopes, no alibi).
 static bool llm_graph_use_gpu_mask(void) {
     static const bool enabled = getenv("GLIMMER_MASK_GPU") ? atoi(getenv("GLIMMER_MASK_GPU")) != 0 : false;
     return enabled;
+}
+
+// Whether the KQ mask of this ubatch is built on the device (the caller is on the K/V row list path).
+// The gate must stay in sync with smallops_attn_mask_build: the F16 mask of flash attention, no draft
+// tree (the host path also hides the non-ancestors of the tree), no attention scopes, no alibi.
+static bool llm_graph_mask_on_gpu(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    return llm_graph_use_gpu_mask() && cparams.flash_attn && !ubatch.tree_parent && !ubatch.attn_scope &&
+        !mctx->get_use_alibi();
+}
+
+// The flags of ggml_attn_mask_build for this ubatch (layout contract in ggml.h). The causal form follows
+// the rewrite the host path applies, see llama_non_causal_type. A slice that holds the cells of a single
+// sequence skips the per-sequence occupancy test: every live row of the slice carries that sequence,
+// the rows are built from its cell list.
+static int32_t llm_graph_mask_flags(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    const bool is_2d = ubatch.is_pos_2d();
+
+    // only the SWA cache (or the SWA layers of a single cache) becomes non-causal
+    bool causal = cparams.causal_attn;
+    if (!causal && mctx->get_non_causal_type() == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal = mctx->get_swa_type() == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal && mctx->get_non_causal_type() == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal = mctx->get_swa_type() != LLAMA_SWA_TYPE_NONE;
+    }
+
+    bool single_seq = llama_kv_cache::get_n_kv_slices(ubatch) == ubatch.n_seqs_unq;
+    for (uint32_t i = 0; single_seq && i < ubatch.n_tokens; ++i) {
+        single_seq = ubatch.n_seq_id[i] == 1;
+    }
+
+    return (causal ? 1 : 0) | (is_2d ? 2 : 0) |
+        (mctx->get_non_causal_type() == LLAMA_NON_CAUSAL_TYPE_SWA_FULL ? 4 : 0) | (single_seq ? 8 : 0);
 }
 
 // dedup helpers
@@ -90,6 +130,8 @@ static bool can_reuse_attn_mask(
     // the current ubatch uses rows only when rows are enabled and it can split into streams
     const bool use_rows = n_kv_rows > 0 && n_slices > 0;
 
+    bool res = true;
+
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
         return false;
@@ -99,19 +141,29 @@ static bool can_reuse_attn_mask(
         return false;
     }
 
-    // M25 B1: the device-built mask carries its own small host inputs; they must have the same shape
+    // M25 B1: the device-built and the host-filled masks are different graphs; a batch that switches
+    // form (f.ex. a draft tree) must not reuse the other form
+    if (use_rows && llm_graph_mask_on_gpu(mctx, ubatch, cparams) != (attn_mask.gpu_raw != nullptr)) {
+        return false;
+    }
+
+    // M25 B1: the device-built mask carries its own small host inputs; they must have the same
+    // shape as the ones the current ubatch needs (see build_attn_inp_attn_mask)
     if (attn_mask.gpu_raw) {
-        return attn_mask.raw->ne[0] == mctx->get_n_kv() &&
-            attn_mask.raw->ne[1] == n_tokens &&
-            attn_mask.gpu_raw->ne[0] == (int64_t) mctx->get_n_kv() + 4*n_tokens &&
-            attn_mask.gpu_seqs->ne[0] == (int64_t) ubatch.n_seqs_unq * (((int64_t) mctx->get_n_kv() + 31)/32);
+        const int64_t n_kv   = mctx->get_n_kv();
+        const int64_t n_seqs = ubatch.n_seqs_unq;
+        const int64_t n_2d   = ubatch.is_pos_2d() ? 1 : 0;
+
+        res &= attn_mask.gpu_raw->ne[0]  == n_kv*(1 + 2*n_2d) + n_seqs + 2*n_tokens*(1 + n_2d);
+        res &= attn_mask.gpu_seqs->ne[0] == n_seqs * ((n_kv + 31)/32);
+        // the flags are baked into the node: a batch with another form (f.ex. several sequences in one slice) needs its own graph
+        res &= attn_mask.gpu_flags == llm_graph_mask_flags(mctx, ubatch, cparams);
     }
 
     if (!use_rows) {
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
-    bool res = true;
     res &= attn_mask.n_kv == mctx->get_n_kv();
     res &= attn_mask.rows->ne[0] == n_kv_rows;
     res &= attn_mask.rows->ne[1] == n_slices;
@@ -145,37 +197,6 @@ static llm_attn_mask build_attn_inp_attn_mask(
         }
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
 
-        // M25 B1: build the mask on the device from a small cell-layout table when every input the
-        // kernel needs is available. The gate must stay in sync with smallops_attn_mask_build:
-        //   - n_stream == 1 (single stream; multi-stream batches keep the host path)
-        //   - no alibi, no M-RoPE 2D (the kernel does not implement the 2D causal tie-break)
-        //   - the SWA window of a STANDARD cache (the window fast path of the CPU fill)
-        //   - no block_uniform (dspark draft blocks share the row of the first token)
-        //   - no rows (fused_kv_rows slices keep the host path)
-        if (llm_graph_use_gpu_mask() && (cparams.kv_unified || ubatch.n_seqs_unq == 1) &&
-                !ubatch.tree_parent && !ubatch.is_pos_2d() &&
-                !ubatch.attn_scope && cparams.causal_attn && mctx->get_non_causal_type() != LLAMA_NON_CAUSAL_TYPE_SWA_FULL &&
-                (mctx->get_swa_type() == LLAMA_SWA_TYPE_NONE || mctx->get_swa_type() == LLAMA_SWA_TYPE_STANDARD)) {
-            const int64_t n_kv     = attn_mask.n_kv;
-            const int64_t n_tokens = ubatch.n_tokens;
-            const int64_t n_seqs   = ubatch.n_seqs_unq;
-            const int32_t n_swa    = mctx->get_n_swa();
-
-            attn_mask.gpu_raw  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv + 4*n_tokens);
-            ggml_set_input(attn_mask.gpu_raw);
-            ggml_set_name(attn_mask.gpu_raw, "attn_inp_mask_cells");
-
-            attn_mask.gpu_seqs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs * ((n_kv + 31)/32));
-            ggml_set_input(attn_mask.gpu_seqs);
-            ggml_set_name(attn_mask.gpu_seqs, "attn_inp_mask_seqs");
-
-            attn_mask.raw = ggml_attn_mask_build(ctx, attn_mask.gpu_raw, attn_mask.gpu_seqs,
-                    n_kv, n_tokens, n_seqs, n_swa, (int32_t) mctx->get_swa_type(),
-                    /*flags =*/ cparams.causal_attn ? 1 : 0);
-            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask_gpu");
-
-            return attn_mask;
-        }
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -183,9 +204,43 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
 
-        attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
-        ggml_set_input(attn_mask.raw);
-        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        // M25 B1: build the mask on the device from a small cell-layout table instead of filling it on the
+        // CPU and uploading it (the F16 mask of a long prompt is gigabytes per batch). The gate must stay in
+        // sync with smallops_attn_mask_build:
+        //   - flash attention (the F16 mask); the host path keeps F32
+        //   - no draft tree, no attention scopes, no alibi
+        // The window type is passed to the kernel, every llama_swa_type is implemented.
+        if (llm_graph_mask_on_gpu(mctx, ubatch, cparams)) {
+            const int64_t n_kv     = attn_mask.n_kv;
+            const int64_t n_tokens = ubatch.n_tokens;
+            const int64_t n_seqs   = ubatch.n_seqs_unq;
+            const bool    is_2d    = ubatch.is_pos_2d();
+            const int32_t flags    = llm_graph_mask_flags(mctx, ubatch, cparams);
+
+            attn_mask.gpu_flags = flags;
+
+            attn_mask.gpu_raw  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv*(1 + 2*is_2d) + n_seqs + 2*n_tokens*(1 + is_2d));
+            ggml_set_input(attn_mask.gpu_raw);
+            ggml_set_name(attn_mask.gpu_raw, "attn_inp_mask_tab");
+
+            attn_mask.gpu_seqs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs * ((n_kv + 31)/32));
+            ggml_set_input(attn_mask.gpu_seqs);
+            ggml_set_name(attn_mask.gpu_seqs, "attn_inp_mask_seqs");
+
+            attn_mask.raw = ggml_attn_mask_build(ctx, attn_mask.rows, attn_mask.gpu_raw, attn_mask.gpu_seqs,
+                    n_kv, n_tokens, n_seqs, mctx->get_n_swa(), (int32_t) mctx->get_swa_type(), flags);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask_gpu");
+
+            if (llama_mask_verify_on()) {
+                // keep the mask block from being reused by the nodes that run after its last reader, so that
+                // llama_context can read the device result back once the whole graph has run
+                ggml_set_output(attn_mask.raw);
+            }
+        } else {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        }
     }
 
     return attn_mask;

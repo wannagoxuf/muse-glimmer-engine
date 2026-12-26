@@ -6,6 +6,17 @@
 #include <type_traits>
 #include <vector>
 
+// [glimmer-mask-verify] GLIMMER_MASK_VERIFY=1: the host path still fills a reference copy of every
+// device-built KQ mask; llama_context compares it with the device result once the batch has run.
+struct llama_mask_verify_ref {
+    ggml_tensor * node;   // the device-built mask node of the current graph that the reference belongs to
+    std::vector<uint8_t> data;
+};
+
+bool llama_mask_verify_on();
+void llama_mask_verify_push(llama_mask_verify_ref && ref);
+std::vector<llama_mask_verify_ref> llama_mask_verify_take();
+
 #ifdef __GNUC__
 #    if defined(__MINGW32__) && !defined(__clang__)
 #        define LLAMA_ATTRIBUTE_FORMAT(...) __attribute__((format(gnu_printf, __VA_ARGS__)))

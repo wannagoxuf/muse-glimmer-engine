@@ -2254,6 +2254,86 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// [glimmer-mask-verify] GLIMMER_MASK_VERIFY=1: compare every device-built KQ mask of the batch with the
+// host reference that set_input_attn_mask_gpu filled for it. Debug only: it synchronizes and reads the
+// masks back after every batch.
+static void llama_mask_verify_check(ggml_cgraph * gf, ggml_backend_sched_t sched) {
+    const std::vector<llama_mask_verify_ref> refs = llama_mask_verify_take();
+
+    ggml_backend_sched_synchronize(sched);
+
+    static int64_t n_nodes     = 0;
+    static int64_t n_bad_nodes = 0;
+    static int64_t n_bad_elems = 0;
+    static int64_t form_count[16][8] = {};   // [flags & 15][n_slices]: which mask forms were checked
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->op != GGML_OP_ATTN_MASK_BUILD) {
+            continue;
+        }
+
+        ++n_nodes;
+        form_count[((const int32_t *) t->op_params)[5] & 15][t->ne[3] < 8 ? t->ne[3] : 7]++;
+
+        const size_t nbytes = ggml_nbytes(t);
+        std::vector<uint8_t> dev(nbytes);
+
+        ggml_backend_tensor_get(t, dev.data(), 0, nbytes);
+
+        const llama_mask_verify_ref * ref = nullptr;
+        for (const auto & r : refs) {
+            if (r.node == t) {
+                ref = &r;
+                break;
+            }
+        }
+
+        int64_t n_bad  = 0;
+        int64_t first  = -1;
+        if (ref == nullptr || ref->data.size() != nbytes) {
+            n_bad = -1;
+        } else {
+            const uint16_t * d = (const uint16_t *) dev.data();
+            const uint16_t * r = (const uint16_t *) ref->data.data();
+            const int64_t   n = (int64_t) nbytes / 2;
+
+            for (int64_t k = 0; k < n; ++k) {
+                if (d[k] != r[k]) {
+                    ++n_bad;
+                    if (first < 0) {
+                        first = k;
+                    }
+                }
+            }
+        }
+
+        if (n_bad != 0) {
+            ++n_bad_nodes;
+            n_bad_elems += n_bad > 0 ? n_bad : 0;
+
+            fprintf(stderr, "[mask-verify] MISMATCH node=%s rows=%lld tps=%lld slices=%lld n_swa=%d bad=%lld first=%lld dev=%04x ref=%04x\n",
+                    t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[3], ((const int32_t *) t->op_params)[3],
+                    (long long) n_bad, (long long) first,
+                    first >= 0 ? ((const uint16_t *) dev.data())[first] : 0u,
+                    first >= 0 ? ((const uint16_t *) ref->data.data())[first] : 0u);
+        }
+    }
+
+    if (n_nodes && (n_nodes <= 8 || n_bad_nodes || n_nodes % 64 == 0)) {
+        fprintf(stderr, "[mask-verify] so far: nodes=%lld bad_nodes=%lld bad_elems=%lld\n",
+                (long long) n_nodes, (long long) n_bad_nodes, (long long) n_bad_elems);
+        for (int f = 0; f < 16; ++f) {
+            for (int sl = 0; sl < 8; ++sl) {
+                if (form_count[f][sl]) {
+                    fprintf(stderr, "[mask-verify]   form flags=%d n_slices=%d: nodes=%lld\n",
+                            f, sl, (long long) form_count[f][sl]);
+                }
+            }
+        }
+    }
+}
+
 // [glimmer-batch-probe] per-batch timing of the decode path (prompt batches included), GLIMMER_BATCH_PROBE=1.
 // Decode runs on one thread, so plain file-scope timestamps are enough and the class needs no new members.
 static int g_bp_mode = -1;
@@ -2364,6 +2444,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         g_bp_gpu0 = ggml_time_us();
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (llama_mask_verify_on()) {
+        llama_mask_verify_check(res->get_gf(), sched.get());
+    }
     lp_sub.end();
     if (batch_probe_on()) {
         g_bp_gpu1 = ggml_time_us();

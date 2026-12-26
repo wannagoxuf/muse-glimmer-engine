@@ -214,6 +214,7 @@ public:
     // the SWA type of this cache (not the model SWA type) and the non-causal mask policy
     llama_swa_type        get_swa_type()        const { return swa_type; }
     llama_non_causal_type get_non_causal_type() const { return hparams.non_causal_type; }
+    bool get_use_alibi() const { return hparams.use_alibi; }
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -471,6 +472,7 @@ public:
     int32_t get_n_swa() const;
     llama_swa_type        get_swa_type()        const { return kv->get_swa_type(); }
     llama_non_causal_type get_non_causal_type() const { return kv->get_non_causal_type(); }
+    bool get_use_alibi() const { return kv->get_use_alibi(); }
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;
