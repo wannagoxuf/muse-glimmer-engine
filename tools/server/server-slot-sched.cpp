@@ -771,7 +771,7 @@ bool server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) 
 
 // [flush-report] shutdown must never silently drop a state: every entry is accounted for in the log,
 // a lost archive means a full recompute of its session on the next start.
-void server_prompt_cache::flush_to_disk() {
+bool server_prompt_cache::flush_to_disk() {
     size_t n_saved = 0;
     size_t n_tokens = 0;
 
