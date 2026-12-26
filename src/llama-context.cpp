@@ -2254,11 +2254,29 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// [glimmer-batch-probe] per-batch timing of the decode path (prompt batches included), GLIMMER_BATCH_PROBE=1.
+// Decode runs on one thread, so plain file-scope timestamps are enough and the class needs no new members.
+static int g_bp_mode = -1;
+static bool batch_probe_on() {
+    if (g_bp_mode < 0) {
+        const char * e = getenv("GLIMMER_BATCH_PROBE");
+        g_bp_mode = e && atoi(e) ? 1 : 0;
+    }
+    return g_bp_mode == 1;
+}
+static int64_t g_bp_apply0 = 0, g_bp_apply1 = 0, g_bp_in0 = 0, g_bp_in1 = 0, g_bp_gpu0 = 0, g_bp_gpu1 = 0, g_bp_prev_end = 0;
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (batch_probe_on()) {
+        g_bp_apply0 = ggml_time_us();
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+    if (batch_probe_on()) {
+        g_bp_apply1 = ggml_time_us();
     }
 
     const char * lph = ggml_lprof_get_phase();
@@ -2328,7 +2346,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         if (lph[0] == 't') ggml_lprof_since("5_prepared");
         ggml_lprof_scope lp_in(lph, "4_set_inputs");
+        if (batch_probe_on()) {
+            g_bp_in0 = ggml_time_us();
+        }
         res->set_inputs(&ubatch);
+        if (batch_probe_on()) {
+            g_bp_in1 = ggml_time_us();
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -2336,8 +2360,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (ggml_lprof_on() && ggml_lprof_mode() >= 2) { ggml_lprof_scope lp_s(lph, "4b_pre_sync"); ggml_backend_sched_synchronize(sched.get()); }
     if (lph[0] == 't') ggml_lprof_since("6_inputs_set");
     ggml_lprof_scope lp_sub(lph, "5_submit");
+    if (batch_probe_on()) {
+        g_bp_gpu0 = ggml_time_us();
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     lp_sub.end();
+    if (batch_probe_on()) {
+        g_bp_gpu1 = ggml_time_us();
+    }
     if (lph[0] == 't') ggml_lprof_since("8_returned");
     if (ggml_lprof_on() && ggml_lprof_mode() >= 2) { ggml_lprof_scope lp_s(lph, "6_gpu_wait"); ggml_backend_sched_synchronize(sched.get()); }
     if (status != GGML_STATUS_SUCCESS) {
@@ -2929,7 +2959,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         lp_prep.end();
+        if (batch_probe_on()) {
+            g_bp_prev_end = g_bp_gpu1;   // still the previous batch's value here (0 for the first batch)
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (batch_probe_on() && res) {
+            fprintf(stderr, "[bp] BATCHPROBE phase=%s pos=%d n=%u between=%.1f apply=%.1f inputs=%.1f gpu=%.1f total=%.1f ms\n",
+                    lph, ubatch.pos[ubatch.n_tokens - 1], ubatch.n_tokens,
+                    (g_bp_apply0 - g_bp_prev_end) / 1e3, (g_bp_apply1 - g_bp_apply0) / 1e3,
+                    (g_bp_in1 - g_bp_in0) / 1e3, (g_bp_gpu1 - g_bp_gpu0) / 1e3, (g_bp_gpu1 - g_bp_prev_end) / 1e3);
+        }
         ggml_lprof_scope lp_out(lph, "7_output_copy");
 
         if (!res) {

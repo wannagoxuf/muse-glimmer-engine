@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <climits>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -146,64 +149,99 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
-    // Register and map the CPU span for direct kernel access.
-    ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
-    if (!mapping.host) {
-        return false;
-    }
-    // Reads selected for the kernel; zero means all reads use DMA.
-    size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
-    // Keep descriptor storage alive until the final stream synchronization.
-    constexpr size_t max_batch_descriptors = 128 * 1024;
-    const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
-    ggml_backend_buffer_ptr descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes) : nullptr);
-    if (!descriptors) {
-        n_reads_kernel = 0;
-    }
-    const auto host_type = ggml_backend_cuda_host_buffer_type();
-    ggml_backend_buffer_ptr host_descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(host_type, bytes) : nullptr);
-    if (!host_descriptors || ggml_backend_buffer_get_type(host_descriptors.get()) != host_type) {
-        n_reads_kernel = 0;
-    }
-    if (n_reads_kernel) {
-        auto * copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(host_descriptors.get()));
-        auto * device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(descriptors.get()));
-        const int threads = 256;
-        const size_t nsm = ggml_cuda_info().devices[device].nsm;
-        size_t i = 0;
-        for (size_t first = 0; first < n_reads_kernel; first += max_batch_descriptors) {
-            const size_t n_batch = std::min(n_reads_kernel - first, max_batch_descriptors);
-            size_t count = 0;
-            for (; i < n_tensors && count < n_batch; ++i) {
-                if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
-                    continue;
+    // [glimmer-copystat] optional breakdown of a batched copy, for tuning the archive and restore paths
+    static const bool copy_stat = [] { const char * e = getenv("GLIMMER_COPYSTAT"); return e && atoi(e) != 0; }();
+    const auto stat_now  = [] { return std::chrono::steady_clock::now(); };
+    const auto stat_ms   = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+    };
+    const auto t_stat0   = copy_stat ? stat_now() : std::chrono::steady_clock::time_point{};
+    double stat_xfer_ms  = 0.0;
+    double stat_reg_ms   = 0.0;
+    double stat_unreg_ms = 0.0;
+    size_t stat_n_kernel = 0;
+    {
+        ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
+        if (!mapping.host) {
+            return false;
+        }
+        if (copy_stat) {
+            stat_reg_ms = stat_ms(t_stat0);
+        }
+        // Reads selected for the kernel; zero means all reads use DMA.
+        size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
+        // Keep descriptor storage alive until the final stream synchronization.
+        constexpr size_t max_batch_descriptors = 128 * 1024;
+        const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
+        ggml_backend_buffer_ptr descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes) : nullptr);
+        if (!descriptors) {
+            n_reads_kernel = 0;
+        }
+        const auto host_type = ggml_backend_cuda_host_buffer_type();
+        ggml_backend_buffer_ptr host_descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(host_type, bytes) : nullptr);
+        if (!host_descriptors || ggml_backend_buffer_get_type(host_descriptors.get()) != host_type) {
+            n_reads_kernel = 0;
+        }
+        if (n_reads_kernel) {
+            auto * copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(host_descriptors.get()));
+            auto * device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(descriptors.get()));
+            const int threads = 256;
+            const size_t nsm = ggml_cuda_info().devices[device].nsm;
+            size_t i = 0;
+            for (size_t first = 0; first < n_reads_kernel; first += max_batch_descriptors) {
+                const size_t n_batch = std::min(n_reads_kernel - first, max_batch_descriptors);
+                size_t count = 0;
+                for (; i < n_tensors && count < n_batch; ++i) {
+                    if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
+                        continue;
+                    }
+                    auto * host = mapping.device + ((uintptr_t) data[i] - begin);
+                    auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
+                    copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
                 }
-                auto * host = mapping.device + ((uintptr_t) data[i] - begin);
-                auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
-                copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
-            }
-            const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (nsm + n_batch - 1) / n_batch));
-            const dim3 blocks((unsigned int) n_batch, (unsigned int) blocks_per_copy);
-            // Stream ordering keeps each kernel ahead of the next descriptor overwrite.
-            CUDA_CHECK(cudaMemcpyAsync(device_copies, copies, n_batch * sizeof(copies[0]), cudaMemcpyHostToDevice, cudaStreamPerThread));
-            ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(device_copies, n_batch);
-            CUDA_CHECK(cudaGetLastError());
-            if (first + n_batch < n_reads_kernel) {
-                // Wait before refilling the pinned host descriptor buffer.
-                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (nsm + n_batch - 1) / n_batch));
+                const dim3 blocks((unsigned int) n_batch, (unsigned int) blocks_per_copy);
+                // Stream ordering keeps each kernel ahead of the next descriptor overwrite.
+                CUDA_CHECK(cudaMemcpyAsync(device_copies, copies, n_batch * sizeof(copies[0]), cudaMemcpyHostToDevice, cudaStreamPerThread));
+                ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(device_copies, n_batch);
+                CUDA_CHECK(cudaGetLastError());
+                if (first + n_batch < n_reads_kernel) {
+                    // Wait before refilling the pinned host descriptor buffer.
+                    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                }
             }
         }
-    }
-    // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.
-    for (size_t i = 0; i < n_tensors; ++i) {
-        if (sizes[i] && (!n_reads_kernel || sizes[i] > max_kernel_read_bytes)) {
-            void * host = const_cast<void *>(data[i]);
-            void * tensor = (char *) tensors[i]->data + offsets[i];
-            CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread));
+        // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i] && (!n_reads_kernel || sizes[i] > max_kernel_read_bytes)) {
+                void * host = const_cast<void *>(data[i]);
+                void * tensor = (char *) tensors[i]->data + offsets[i];
+                CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread));
+            }
         }
+        // Wait for transfers before releasing the CPU mapping and descriptor buffers.
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (copy_stat) {
+            stat_xfer_ms = stat_ms(t_stat0) - stat_reg_ms;
+            stat_n_kernel = n_reads_kernel;
+        }
+    }   // the host span is released here (cudaHostUnregister)
+    if (copy_stat) {
+        stat_unreg_ms = stat_ms(t_stat0) - stat_reg_ms - stat_xfer_ms;
+        size_t s_min = SIZE_MAX, s_max = 0;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i]) {
+                s_min = std::min(s_min, sizes[i]);
+                s_max = std::max(s_max, sizes[i]);
+            }
+        }
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        fprintf(stderr, "COPYSTAT %s: tensors=%zu small=%zu kernel=%zu read=[%zu..%zu B] payload=%.2f GiB span=%.2f GiB | "
+                        "register=%.0f ms xfer=%.0f ms (%.2f GB/s) unregister=%.0f ms\n",
+                to_host ? "D2H" : "H2D", n_reads, n_reads_small, stat_n_kernel,
+                s_min == SIZE_MAX ? 0 : s_min, s_max, payload_bytes / gib, (end - begin) / gib,
+                stat_reg_ms, stat_xfer_ms, stat_xfer_ms > 0 ? payload_bytes / stat_xfer_ms / 1e6 : 0.0, stat_unreg_ms);
     }
-    // Wait for transfers before releasing the CPU mapping and descriptor buffers.
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     return true;
 #endif
 }

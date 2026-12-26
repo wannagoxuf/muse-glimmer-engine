@@ -95,6 +95,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -1310,10 +1311,15 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
         return;
     }
 
+    const auto fb_now = [] { return std::chrono::steady_clock::now(); };
+    static const bool fb_stat = [] { const char * e = getenv("GLIMMER_COPYSTAT"); return e && atoi(e) != 0; }();
+    const auto fb_t0 = fb_stat ? fb_now() : std::chrono::steady_clock::time_point{};
+    size_t fb_bytes = 0;
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
             continue;
         }
+        fb_bytes += sizes[i];
         CUDA_CHECK(cudaMemcpyAsync(
             (char *) tensors[i]->data + offsets[i],
             data[i],
@@ -1323,6 +1329,11 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (fb_stat) {
+        const double ms = std::chrono::duration<double, std::milli>(fb_now() - fb_t0).count();
+        fprintf(stderr, "COPYSTAT H2D-fallback: tensors=%zu payload=%.2f MiB | xfer=%.1f ms (%.2f GB/s)\n",
+                n_tensors, fb_bytes / 1048576.0, ms, fb_bytes / ms / 1e6);
+    }
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -1335,10 +1346,15 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
         return;
     }
 
+    const auto fb_now = [] { return std::chrono::steady_clock::now(); };
+    static const bool fb_stat = [] { const char * e = getenv("GLIMMER_COPYSTAT"); return e && atoi(e) != 0; }();
+    const auto fb_t0 = fb_stat ? fb_now() : std::chrono::steady_clock::time_point{};
+    size_t fb_bytes = 0;
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
             continue;
         }
+        fb_bytes += sizes[i];
         CUDA_CHECK(cudaMemcpyAsync(
             data[i],
             (const char *) tensors[i]->data + offsets[i],
@@ -1348,6 +1364,11 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (fb_stat) {
+        const double ms = std::chrono::duration<double, std::milli>(fb_now() - fb_t0).count();
+        fprintf(stderr, "COPYSTAT D2H-fallback: tensors=%zu payload=%.2f MiB | xfer=%.1f ms (%.2f GB/s)\n",
+                n_tensors, fb_bytes / 1048576.0, ms, fb_bytes / ms / 1e6);
+    }
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {

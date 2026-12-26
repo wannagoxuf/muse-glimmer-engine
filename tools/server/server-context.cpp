@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -1266,6 +1267,23 @@ public:
     static int64_t idle_hot_ms() {
         const char * v = std::getenv("GLIMMER_IDLE_HOT_MS");
         return (int64_t) std::strtol(v ? v : "300000", nullptr, 10);
+    }
+    // [glimmer-archive-skip] on a zero-copy hit the slot residue is archived before the reuse only when the
+    // new prompt branches off inside it (see process_single_task). GLIMMER_ARCHIVE_SAME_SRC_SKIP=0 restores
+    // the unconditional archive of every residue. GLIMMER_ARCHIVE_SKIP_TAIL: a branch point this many tokens
+    // before the end of the residue still counts as the same session, so at most that many cached tokens are
+    // recomputed when the old branch returns. GLIMMER_ARCHIVE_ON_REUSE=0 disables the archive altogether.
+    static bool archive_on_reuse() {
+        const char * v = std::getenv("GLIMMER_ARCHIVE_ON_REUSE");
+        return v == nullptr || std::atoi(v) != 0;
+    }
+    static size_t archive_skip_tail() {
+        const char * v = std::getenv("GLIMMER_ARCHIVE_SAME_SRC_SKIP");
+        if (v && std::atoi(v) == 0) {
+            return 0;
+        }
+        v = std::getenv("GLIMMER_ARCHIVE_SKIP_TAIL");
+        return (size_t) std::strtoull(v ? v : "64", nullptr, 10);
     }
     int64_t n_kv_evictions = 0; // how many idle slots were evicted (archived + cleared) on demand
 
@@ -3546,9 +3564,19 @@ private:
         const int64_t ckpt_t0 = ggml_time_us();
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t ckpt_t1 = ggml_time_us();
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t ckpt_t2 = ggml_time_us();
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        // [glimmer-ckpt-probe] where the synchronous checkpoint save goes, GLIMMER_CKPT_PROBE=1
+        static const bool ckpt_probe = [] { const char * e = getenv("GLIMMER_CKPT_PROBE"); return e && atoi(e) != 0; }();
+        if (ckpt_probe) {
+            fprintf(stderr, "[ckpt] CKPTPROBE tgt=%.1f dft=%.1f spec=%.1f total=%.1f ms (tgt %.1f MiB, dft %.1f MiB, spec %.1f MiB)\n",
+                    (ckpt_t1 - ckpt_t0) / 1000.0, (ckpt_t2 - ckpt_t1) / 1000.0, (ggml_time_us() - ckpt_t2) / 1000.0,
+                    (ggml_time_us() - ckpt_t0) / 1000.0, cur.data_tgt.size() / 1048576.0, cur.data_dft.size() / 1048576.0,
+                    cur.data_spec.size() / 1048576.0);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4054,7 +4082,27 @@ private:
                         // task's prompt. Archive it first, so that session's next round restores from
                         // the cache instead of recomputing the whole prompt from scratch. A failed save
                         // never blocks the launch: the residue stays in the pool either way.
-                        slot->prompt_save(*prompt_cache);
+                        //
+                        // The residue is overwritten only when the new prompt branches off inside it. When the
+                        // slot's prompt is a prefix of the new one (the next turn of the same session) the
+                        // prefill merely extends it: nothing is lost while the task runs, and every path that
+                        // reclaims the slot later saves the extended state. Archiving here would copy the whole
+                        // state to the host on every turn, seconds for a long session, for an entry that the
+                        // next archive of this slot replaces before it can be used.
+                        const size_t n_residue = slot->prompt.tokens.size();
+                        const size_t lcp       = slot->prompt.tokens.get_common_prefix(task.tokens);
+                        const bool same_source = lcp + archive_skip_tail() >= n_residue &&
+                                                 are_lora_equal(slot->prompt.lora, get_task_lora(task));
+
+                        if (same_source) {
+                            SRV_INF("[no-recompute] task %d continues slot %d in place (common prefix %zu of %zu residue tokens), archive skipped\n",
+                                    id_task, slot->id, lcp, n_residue);
+                        } else if (archive_on_reuse()) {
+                            const int64_t t_start = ggml_time_us();
+                            slot->prompt_save(*prompt_cache);
+                            SRV_INF("[no-recompute] task %d: archived %zu residue tokens of slot %d before the reuse, took %.0f ms\n",
+                                    id_task, n_residue, slot->id, (ggml_time_us() - t_start) / 1000.0);
+                        }
                     }
 
                     const auto donor = find_donor(*slot, task);
