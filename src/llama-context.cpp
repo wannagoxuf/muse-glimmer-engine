@@ -1980,8 +1980,17 @@ void llama_context::layer_inp_dev_alloc() {
 
     layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
     if (layer_inp_backend && !ev_layer_inp_written) {
-        ev_layer_inp_written.reset(ggml_backend_event_new(layer_inp_dev_dev));
-        ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
+        // [M31] the meta device has no events and its simple_devs list is empty at runtime;
+        // create the events on the rank0 real device (same stream the rank0 writes run on).
+        ggml_backend_dev_t ev_dev = layer_inp_dev_dev;
+        if (ggml_backend_is_meta(layer_inp_backend)) {
+            ggml_backend_t b0 = ggml_backend_meta_simple_backend(layer_inp_backend, 0);
+            if (b0) {
+                ev_dev = ggml_backend_get_device(b0);
+            }
+        }
+        ev_layer_inp_written.reset(ggml_backend_event_new(ev_dev));
+        ev_layer_inp_read.reset(ggml_backend_event_new(ev_dev));
         ev_layer_inp_read_recorded = false;
     }
 }
@@ -2929,21 +2938,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // [M31] bit64: queued (device-side wait) also for large injection batches (prefill escort).
     // CUDA only (checked below); the host-side sync would stall the CPU for the whole target
     // forward (measured 276-1400 ms per batch at large n_kv).
+    // [M31] the layer input device may be a meta device under -sm tensor (name "Meta()"), which
+    // now does support events via the rank0 stream; accept CUDA or meta-CUDA by name containment.
+    // A Metal target never matches (its queue-side wait trips the command buffer timeout).
+    const char * li_dev_name = ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev);
     const bool inject_queued = has_embd_row && (ggml_draftopt() & 32) &&
         ((ggml_draftopt() & 64) || n_tokens_all <= 64) &&
         cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
-        strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
+        (strstr(li_dev_name, "CUDA") != nullptr || strstr(li_dev_name, "Meta") != nullptr);
     if (g_gp3.on && has_embd_row) {
         static int g_q_n = 0;
         if (g_q_n++ < 3) {
-            fprintf(stderr, "[qdbg] n=%d dopt=%d b32=%d b64=%d nover64=%d co_eq_parent=%d written=%d devname=%d queued=%d evrec=%d\n",
+            fprintf(stderr, "[qdbg] n=%d dopt=%d b32=%d b64=%d nover64=%d co_eq_parent=%d written=%d devname=%d queued=%d evrec=%d dev=[%.24s] str=%d\n",
                     (int) n_tokens_all, ggml_draftopt(), !!(ggml_draftopt() & 32), !!(ggml_draftopt() & 64),
                     (int) (((ggml_draftopt() & 64)) || n_tokens_all <= 64),
                     (int) (cparams.ctx_other == ctx_parent),
                     cparams.ctx_other ? (int) (cparams.ctx_other->ev_layer_inp_written != nullptr) : -1,
                     cparams.ctx_other ? strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) : -2,
                     (int) inject_queued,
-                    (int) ev_layer_inp_read_recorded);
+                    (int) ev_layer_inp_read_recorded,
+                    ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev),
+                    (int) (strstr(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA") != nullptr));
         }
     }
 
@@ -3041,13 +3056,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
+    // [M31] device-side event support for meta targets: pick this context's own non-meta CUDA
+    // backend so the wait parks the *reader's* stream (queue-side ordering with the target's
+    // rank0 writes) instead of syncing the whole target scheduler on the host.
+    ggml_backend_t ev_local_backend = nullptr;
+    if (inject_src) {
+        for (auto & b : backends) {
+            ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+            if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_META &&
+                    strncmp(ggml_backend_dev_name(d), "CUDA", 4) == 0) {
+                ev_local_backend = b.get();
+                break;
+            }
+        }
+    }
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
-            if (inject_queued) {
-                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            if (inject_queued && ev_local_backend) {
+                ggml_backend_event_wait(ev_local_backend, inject_src->ev_layer_inp_written.get());
+            } else if (inject_queued) {
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
             } else {
                 ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
             }
@@ -3316,7 +3347,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
     if (inject_src) {
-        if (inject_backend) {
+        if (inject_backend && ev_local_backend) {
+            ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), ev_local_backend);
+            inject_src->ev_layer_inp_read_recorded = true;
+        } else if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
         } else {

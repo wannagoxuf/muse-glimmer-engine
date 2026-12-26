@@ -186,6 +186,11 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// [M31] note: the meta device does NOT implement events. At runtime the device context's
+// simple_devs list is empty (the name is literally "Meta()"), so indexing [0] would be UB.
+// Events are created by the caller (llama layer) on the rank0 real device obtained via
+// ggml_backend_meta_simple_backend(meta_backend, 0); backend-level record/wait below forward
+// to that same rank0 stream, which is what gives the cross-backend ordering.
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .get_name             = */ ggml_backend_meta_device_get_name,
     /* .get_description      = */ ggml_backend_meta_device_get_description,
@@ -3195,6 +3200,25 @@ static void ggml_backend_meta_graph_optimize(
     graph_optimize_0(simple_0, cgraph, params);
 }
 
+// [M31] forward record/wait to the rank0 simple backend: record lands on the same stream the
+// rank0 writes run on (FIFO => record fires after the write), wait parks the rank0 stream until
+// the event fires. Cross-backend waits pass the event to a non-meta backend directly.
+static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    ggml_backend_t simple_0 = ggml_backend_meta_simple_backend(backend, 0);
+    if (simple_0->iface.event_record) {
+        simple_0->iface.event_record(simple_0, event);
+    }
+}
+
+static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    ggml_backend_t simple_0 = ggml_backend_meta_simple_backend(backend, 0);
+    if (simple_0->iface.event_wait) {
+        simple_0->iface.event_wait(simple_0, event);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -3209,8 +3233,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_plan_update       = */ nullptr,
     /* .graph_plan_compute      = */ nullptr,
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
-    /* .event_record            = */ nullptr,
-    /* .event_wait              = */ nullptr,
+    /* .event_record            = */ ggml_backend_meta_event_record,
+    /* .event_wait              = */ ggml_backend_meta_event_wait,
     /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
