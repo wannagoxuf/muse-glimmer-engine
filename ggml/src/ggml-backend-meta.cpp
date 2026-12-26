@@ -10,11 +10,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1653,6 +1657,233 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// [glimmer-narrow-rows] A column-split tensor with many narrow rows -- the shape of the KV cache under a
+// tensor split: one row per token, a few hundred bytes per rank -- turns the 2D copies in the generic chunk
+// branch into one tiny PCIe burst per row. Measured on 2x RTX 4090: about 0.5 GB/s, so archiving a long session
+// takes seconds and the context checkpoint is dominated by it. On each rank the rows are adjacent, so the block
+// moves as one contiguous 1D transfer at full PCIe rate, and the ranks' column slices are woven into full rows on
+// the host. The bytes land exactly where the 2D copy puts them, the state layout does not change. Only the plain
+// column split (one segment, one repeat) with many rows and narrow slices takes this path; everything else keeps
+// the 2D copy. GLIMMER_META_NARROW_ROWS=0 restores the 2D copy everywhere.
+struct ggml_backend_meta_narrow {
+    bool                usable = false;
+    const char *        why   = "not-checked";   // when not usable: the condition that failed
+    std::vector<size_t> bytes;                   // slice width of each rank, in bytes
+    std::vector<size_t> cols;                    // offset of each rank's slice inside a full host row
+};
+
+static bool ggml_backend_meta_copystat() {
+    const char * e = getenv("GLIMMER_COPYSTAT");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static ggml_backend_meta_narrow ggml_backend_meta_narrow_rows(
+        const struct ggml_tensor * tensor, size_t n_bufs, const int64_t * ne, int64_t blck_size, size_t nb0, int64_t row_count) {
+    ggml_backend_meta_narrow r;
+    // Q4_U weights use the stream layout xq || xd || xm, not row-major rows
+    if (row_count < 256 || tensor->type == GGML_TYPE_Q4_U) {
+        r.why = "rows<256-or-Q4_U";
+        return r;
+    }
+    size_t col = 0;
+    for (size_t j = 0; j < n_bufs; ++j) {
+        const size_t b = (size_t) (ne[j]/blck_size) * nb0;
+        const struct ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (b == 0) {
+            r.bytes.push_back(0);
+            r.cols.push_back(col);
+            continue;
+        }
+        if (b > 65536 || st == nullptr || st->nb[1] != b) {
+            r = ggml_backend_meta_narrow{};
+            r.why = "wide-slice-or-noncontig";
+            return r;
+        }
+        r.bytes.push_back(b);
+        r.cols.push_back(col);
+        col += b;
+    }
+    r.usable = true;
+    r.why   = "ok";
+    return r;
+}
+
+static bool ggml_backend_meta_narrow_enabled() {
+    const char * e = getenv("GLIMMER_META_NARROW_ROWS");
+    return e == nullptr || atoi(e) != 0;
+}
+
+static void ggml_backend_meta_stat(const char * op, const ggml_backend_meta_narrow & nw,
+        const ggml_backend_meta_split_state & ss, const struct ggml_tensor * t, size_t n_bufs, int64_t rows) {
+    size_t bytes = 0;
+    for (size_t b : nw.bytes) {
+        bytes += b;
+    }
+    size_t share[2] = { 0, 0 };
+    for (size_t j = 0; j < n_bufs && j < 2; ++j) {
+        share[j] = (size_t) ss.ne[j];
+    }
+    fprintf(stderr, "COPYSTAT META op=%s path=2d rows=%lld bytes/row=%zu axis=%d seg=%d nr0=%lld ne=[%lld,%lld] "
+                    "type=%d n_bufs=%zu share=[%zu,%zu] why=%s\n",
+            op, (long long) rows, bytes, (int) ss.axis, (int) ss.n_segments, (long long) ss.nr[0],
+            (long long) t->ne[0], (long long) t->ne[1], (int) t->type, n_bufs, share[0], share[1], nw.why);
+}
+
+// bounded staging: at most 32 MiB per rank per chunk
+static int64_t ggml_backend_meta_narrow_chunk_rows(const ggml_backend_meta_narrow & nw) {
+    size_t widest = 1;
+    for (size_t b : nw.bytes) {
+        widest = std::max(widest, b);
+    }
+    return std::max<int64_t>(1, (int64_t) ((32u << 20) / widest));
+}
+
+// The staging buffers stay allocated between calls: these paths run once per tensor of a state, and
+// faulting in fresh pages every time would cost more than the copies themselves.
+static std::mutex                              g_meta_narrow_mu;
+static std::vector<std::unique_ptr<uint8_t[]>> g_meta_narrow_stage;
+static std::vector<size_t>                     g_meta_narrow_cap;
+
+static int ggml_backend_meta_narrow_threads(int64_t rows) {
+    if (rows < 4096) {
+        return 1;
+    }
+    return (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+}
+
+template <typename FN>
+static void ggml_backend_meta_run_threads(int n_threads, FN && fn) {
+    if (n_threads <= 1) {
+        fn(0);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve((size_t) n_threads - 1);
+    for (int t = 1; t < n_threads; ++t) {
+        threads.emplace_back([&fn, t] { fn(t); });
+    }
+    fn(0);
+    for (auto & th : threads) {
+        th.join();
+    }
+}
+
+static std::vector<uint8_t *> ggml_backend_meta_narrow_stage_get(const ggml_backend_meta_narrow & nw, int64_t chunk_rows) {
+    const size_t n_bufs = nw.bytes.size();
+    g_meta_narrow_stage.resize(n_bufs);
+    g_meta_narrow_cap.resize(n_bufs);
+    std::vector<uint8_t *> p(n_bufs, nullptr);
+    for (size_t j = 0; j < n_bufs; ++j) {
+        const size_t need = (size_t) chunk_rows * nw.bytes[j];
+        if (g_meta_narrow_cap[j] < need) {
+            g_meta_narrow_stage[j].reset(new uint8_t[need]);
+            g_meta_narrow_cap[j] = need;
+        }
+        p[j] = g_meta_narrow_stage[j].get();
+    }
+    return p;
+}
+
+static void ggml_backend_meta_get_narrow_rows(
+        const struct ggml_tensor * tensor, void * data, size_t row_stride, int64_t row_start, int64_t row_count,
+        const ggml_backend_meta_narrow & nw) {
+    const size_t     n_bufs     = nw.bytes.size();
+    const int64_t    chunk_rows = ggml_backend_meta_narrow_chunk_rows(nw);
+    const int        n_weave    = ggml_backend_meta_narrow_threads(chunk_rows);
+    const bool       stat       = ggml_backend_meta_copystat();
+    double           t_xfer     = 0;
+    double           t_weave    = 0;
+
+    std::lock_guard<std::mutex>        lock(g_meta_narrow_mu);
+    const std::vector<uint8_t *>       stage = ggml_backend_meta_narrow_stage_get(nw, chunk_rows);
+
+    for (int64_t r0 = 0; r0 < row_count; r0 += chunk_rows) {
+        const int64_t rows = std::min(chunk_rows, row_count - r0);
+        const int64_t t0   = ggml_time_us();
+
+        // one contiguous device-to-host transfer per rank; the ranks move in parallel (one PCIe link each)
+        ggml_backend_meta_run_threads((int) n_bufs, [&](int j) {
+            if (nw.bytes[j] == 0) {
+                return;
+            }
+            const struct ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, (size_t) j);
+            ggml_backend_tensor_get(st, stage[j], (size_t) (row_start + r0) * st->nb[1], (size_t) rows * nw.bytes[j]);
+        });
+        const int64_t t1 = ggml_time_us();
+
+        // weave the ranks' slices into the full host rows
+        ggml_backend_meta_run_threads(n_weave, [&](int tid) {
+            for (int64_t r = tid; r < rows; r += n_weave) {
+                char * dst = (char *) data + (size_t) (r0 + r) * row_stride;
+                for (size_t j = 0; j < n_bufs; ++j) {
+                    if (nw.bytes[j] == 0) {
+                        continue;
+                    }
+                    memcpy(dst + nw.cols[j], stage[j] + (size_t) r * nw.bytes[j], nw.bytes[j]);
+                }
+            }
+        });
+        const int64_t t2 = ggml_time_us();
+        t_xfer  += (t1 - t0) / 1000.0;
+        t_weave += (t2 - t1) / 1000.0;
+    }
+
+    if (stat) {
+        fprintf(stderr, "COPYSTAT NARROW op=get rows=%lld xfer=%.1f ms weave=%.1f ms\n",
+                (long long) row_count, t_xfer, t_weave);
+    }
+}
+
+static void ggml_backend_meta_set_narrow_rows(
+        struct ggml_tensor * tensor, const void * data, size_t row_stride, int64_t row_start, int64_t row_count,
+        const ggml_backend_meta_narrow & nw) {
+    const size_t     n_bufs     = nw.bytes.size();
+    const int64_t    chunk_rows = ggml_backend_meta_narrow_chunk_rows(nw);
+    const int        n_weave    = ggml_backend_meta_narrow_threads(chunk_rows);
+    const bool       stat       = ggml_backend_meta_copystat();
+    double           t_xfer     = 0;
+    double           t_weave    = 0;
+
+    std::lock_guard<std::mutex>        lock(g_meta_narrow_mu);
+    const std::vector<uint8_t *>       stage = ggml_backend_meta_narrow_stage_get(nw, chunk_rows);
+
+    for (int64_t r0 = 0; r0 < row_count; r0 += chunk_rows) {
+        const int64_t rows = std::min(chunk_rows, row_count - r0);
+        const int64_t t0   = ggml_time_us();
+
+        // split the full host rows into the ranks' slices
+        ggml_backend_meta_run_threads(n_weave, [&](int tid) {
+            for (int64_t r = tid; r < rows; r += n_weave) {
+                const char * src = (const char *) data + (size_t) (r0 + r) * row_stride;
+                for (size_t j = 0; j < n_bufs; ++j) {
+                    if (nw.bytes[j] == 0) {
+                        continue;
+                    }
+                    memcpy(stage[j] + (size_t) r * nw.bytes[j], src + nw.cols[j], nw.bytes[j]);
+                }
+            }
+        });
+        const int64_t t1 = ggml_time_us();
+
+        // one contiguous host-to-device transfer per rank, the ranks in parallel
+        ggml_backend_meta_run_threads((int) n_bufs, [&](int j) {
+            if (nw.bytes[j] == 0) {
+                return;
+            }
+            struct ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, (size_t) j);
+            ggml_backend_tensor_set(st, stage[j], (size_t) (row_start + r0) * st->nb[1], (size_t) rows * nw.bytes[j]);
+        });
+        const int64_t t2 = ggml_time_us();
+        t_weave += (t1 - t0) / 1000.0;
+        t_xfer  += (t2 - t1) / 1000.0;
+    }
+
+    if (stat) {
+        fprintf(stderr, "COPYSTAT NARROW op=set rows=%lld weave=%.1f ms xfer=%.1f ms\n",
+                (long long) row_count, t_weave, t_xfer);
+    }
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1836,6 +2067,20 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+
+            // [glimmer-narrow-rows] the KV cache shape: many narrow rows, see the helpers above
+            if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 && ggml_backend_meta_narrow_enabled()) {
+                const ggml_backend_meta_narrow nw = ggml_backend_meta_narrow_rows(
+                        tensor, n_bufs, split_state.ne, ggml_blck_size(tensor->type), tensor->nb[0], i_stop - i_start);
+                if (nw.usable) {
+                    ggml_backend_meta_set_narrow_rows(tensor, data, chunk_size_full, i_start, i_stop - i_start, nw);
+                    return;
+                }
+                if (ggml_backend_meta_copystat() && i_stop - i_start >= 256) {
+                    ggml_backend_meta_stat("set", nw, split_state, tensor, n_bufs, i_stop - i_start);
+                }
+            }
+
             size_t offset_j = 0;
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -1972,6 +2217,20 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+
+            // [glimmer-narrow-rows] the KV cache shape: many narrow rows, see the helpers above
+            if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 && ggml_backend_meta_narrow_enabled()) {
+                const ggml_backend_meta_narrow nw = ggml_backend_meta_narrow_rows(
+                        tensor, n_bufs, split_state.ne, ggml_blck_size(tensor->type), tensor->nb[0], i_stop - i_start);
+                if (nw.usable) {
+                    ggml_backend_meta_get_narrow_rows(tensor, data, chunk_size_full, i_start, i_stop - i_start, nw);
+                    return;
+                }
+                if (ggml_backend_meta_copystat() && i_stop - i_start >= 256) {
+                    ggml_backend_meta_stat("get", nw, split_state, tensor, n_bufs, i_stop - i_start);
+                }
+            }
+
             size_t offset_j = 0;
             for (size_t j = 0; j < n_bufs; j++){
                 const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
