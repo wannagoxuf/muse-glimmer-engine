@@ -478,8 +478,10 @@ void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 // KQ mask over K/V row lists, expanded on the device from the small cell-layout table (see
 // ggml_attn_mask_build in ggml.c). The predicate is a verbatim port of the per-cell check in
 // set_input_attn_mask_impl (llama-kv-cache.cpp): padding / empty cell / foreign sequence / causal /
-// M-RoPE 2D tie-break / SWA. The gate at the llama-graph call site keeps the host path for the forms
-// the kernel does not implement: draft trees, attention scopes, alibi.
+// M-RoPE 2D tie-break / SWA, then the tree of flags bit 4 (a verbatim port of set_input_attn_mask_tree:
+// a tree cell is visible only to its ancestors). The gate at the llama-graph call site keeps the host
+// path for the forms the kernel does not implement: draft trees of more than 64 tokens, attention
+// scopes, alibi.
 // A block owns 256 mask columns of one slice and loops over the tokens: the per-column cell data is
 // gathered once into shared memory, and every token writes its 256 columns contiguously.
 // swa_type follows enum llama_swa_type: 0 NONE, 1 STANDARD, 2 CHUNKED, 3 SYMMETRIC.
@@ -511,11 +513,12 @@ static __global__ void smallops_attn_mask_build(
         const int n_tps,                             // tokens per slice
         const int n_words,                           // words per occupancy bitset
         const int off_x, const int off_y, const int off_posmin, const int off_tok, const int off_tok2d,
-        const int n_swa, const int swa_type, const int flags) {
+        const int n_swa, const int swa_type, const int flags, const int n_tree) {
     __shared__ int s_j[TPB];
     __shared__ int s_p0[TPB];
     __shared__ int s_x[TPB];
     __shared__ int s_y[TPB];
+    __shared__ int s_tk[TPB];   // flags bit 4: the tree token whose cell this column holds, or -1
 
     const int  tx      = threadIdx.x;
     const int  c       = blockIdx.x*TPB + tx;
@@ -524,6 +527,7 @@ static __global__ void smallops_attn_mask_build(
     const bool causal  = (flags & 1) != 0;
     const bool swa_full = (flags & 4) != 0;
     const bool single   = (flags & 8) != 0;
+    const bool tree     = (flags & 16) != 0;
 
     int j = -1;
     if (c < n_rows) {
@@ -535,6 +539,18 @@ static __global__ void smallops_attn_mask_build(
     s_p0[tx] = live ? a[j] : -1;
     s_x[tx]  = live && is_2d ? a[off_x + j] : 0;
     s_y[tx]  = live && is_2d ? a[off_y + j] : 0;
+    s_tk[tx] = -1;
+    if (tree && live) {
+        // the tree table rides behind the token table (off_tok2d, the batch is never 2D then):
+        // position, cell, ancestor bits 0-31 and 32-63 of every token
+        const int off_tree = off_tok2d;
+        for (int k = 0; k < n_tree; ++k) {
+            if (a[off_tree + 4*k + 1] == j) {
+                s_tk[tx] = k;
+                break;
+            }
+        }
+    }
     __syncthreads();
 
     for (int t = 0; t < TM; ++t) {
@@ -582,6 +598,15 @@ static __global__ void smallops_attn_mask_build(
             }
         }
 
+        if (tree && cj >= 0 && s_tk[tx] >= 0) {
+            // a tree cell is visible only to its ancestors (set_input_attn_mask_tree on the host)
+            const int tk    = s_tk[tx];
+            const int wsel  = tk < 32 ? a[off_tok2d + 4*i + 2] : a[off_tok2d + 4*i + 3];
+            if (!((wsel >> (tk & 31)) & 1)) {
+                result = -INFINITY;
+            }
+        }
+
         if (c < n_rows) {
             out[(int64_t) i*ld + c] = result;
         }
@@ -614,7 +639,7 @@ void ggml_cuda_op_attn_mask_build(ggml_backend_cuda_context & ctx, ggml_tensor *
         (half *) dst->data,
         (int) (dst->nb[1] / sizeof(half)), n_rows, n_tps, n_words,
         off_x, off_y, off_posmin, off_tok, off_tok2d,
-        ggml_get_op_params_i32(dst, 3), ggml_get_op_params_i32(dst, 4), ggml_get_op_params_i32(dst, 5));
+        ggml_get_op_params_i32(dst, 3), ggml_get_op_params_i32(dst, 4), ggml_get_op_params_i32(dst, 5), n_tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 

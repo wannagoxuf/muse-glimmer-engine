@@ -6856,7 +6856,8 @@ struct ggml_tensor * ggml_attn_mask_build(
 
     const int64_t is_2d = (flags >> 1) & 1;
 
-    GGML_ASSERT(a->ne[0] == n_kv*(1 + 2*is_2d) + n_seqs + 2*n_tokens*(1 + is_2d));
+    GGML_ASSERT(!(flags & 16) || (!is_2d && n_tokens <= 64));
+    GGML_ASSERT(a->ne[0] == n_kv*(1 + 2*is_2d) + n_seqs + 2*n_tokens*(1 + is_2d) + ((flags & 16) ? 4*n_tokens : 0));
     GGML_ASSERT(cell_seq->ne[0] == n_seqs * ((n_kv + 31)/32));
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, rows->ne[0], n_tokens/rows->ne[1], 1, rows->ne[1]);

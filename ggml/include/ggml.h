@@ -2610,13 +2610,17 @@ extern "C" {
     //   a        I32, the cell table: [n_kv] position of every cell (-1: empty); when flags bit 1 (M-RoPE 2D)
     //              [n_kv] x then [n_kv] y of every cell; then [n_seqs] min position of every sequence of the
     //              batch; then [n_tokens] x 2: position of the token, index of its sequence among the
-    //              sequences of the batch; when flags bit 1 again [n_tokens] x 2: x then y of the token
+    //              sequences of the batch; when flags bit 1 again [n_tokens] x 2: x then y of the token;
+    //            when flags bit 4 (draft tree, at most 64 tokens, never with bit 1) [n_tokens] x 4:
+    //              position of the token, cell of the token (the mask column hidden for the tokens it is
+    //              not an ancestor of), ancestor bits 0-31, ancestor bits 32-63
     //   cell_seq [n_seqs * ((n_kv + 31)/32)] I32: one occupancy bitset per sequence of the batch
     //              (bit c set when cell c carries the sequence)
     //   result [n_rows, n_tokens/n_slices, 1, n_slices] F16: 0 where the token sees the column, -INF elsewhere
     // op_params: 0 = n_kv, 1 = n_tokens, 2 = n_seqs, 3 = n_swa, 4 = swa_type,
     //            5 = flags (bit 0: causal, bit 1: M-RoPE 2D, bit 2: non-causal SWA_FULL,
-    //            bit 3: every slice holds the cells of a single sequence, the bitsets are not read)
+    //            bit 3: every slice holds the cells of a single sequence, the bitsets are not read,
+    //            bit 4: the batch is a draft tree, the a table ends with the tree table)
     GGML_API struct ggml_tensor * ggml_attn_mask_build(
             struct ggml_context * ctx,
             struct ggml_tensor  * rows,

@@ -2477,6 +2477,28 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
         }
     }
 
+    // draft tree [n_tokens] x 4: position of the token, cell of the token (the mask column hidden for
+    // the tokens it is not an ancestor of), ancestor bits 0-31 and 32-63 — the same table the host path
+    // fills for ggml_tree_mask (see set_input_attn_mask). The gate only lets trees of at most 64 tokens
+    // through, the kernel reads the table when flags bit 4 is set.
+    if (ubatch->tree_parent) {
+        GGML_ASSERT(!is_2d && n_tokens <= 64 && last_cells.size() == (size_t) n_tokens);
+
+        int32_t * tr = a + n_kv*(1 + 2*is_2d) + n_seqs + 2*n_tokens*(1 + is_2d);
+
+        uint64_t anc[64];
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const int32_t p = ubatch->tree_parent[i];
+            GGML_ASSERT(ubatch->pos[i] >= ubatch->pos[0]);
+            anc[i] = (p >= 0 ? anc[p] : 0) | 1ull << i;
+
+            tr[4*i + 0] = ubatch->pos[i];
+            tr[4*i + 1] = last_cells[i].second;
+            tr[4*i + 2] = (int32_t) (uint32_t) anc[i];
+            tr[4*i + 3] = (int32_t) (uint32_t) (anc[i] >> 32);
+        }
+    }
+
     // per sequence of the batch: the occupancy bitset of its cells (bit c set when cell c carries the sequence)
     uint32_t * seqs = (uint32_t *) attn_mask.gpu_seqs->data;
     std::fill(seqs, seqs + n_seqs*n_words, 0u);
@@ -2511,6 +2533,9 @@ void llama_kv_cache::set_input_attn_mask_gpu(const llm_attn_mask & attn_mask, co
         };
 
         set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) ref.data.data(), (attn_mask.gpu_flags & 1) != 0);
+        if (ubatch->tree_parent) {
+            set_input_attn_mask_tree<ggml_fp16_t>(args, last_cells, (ggml_fp16_t *) ref.data.data());
+        }
         llama_mask_verify_push(std::move(ref));
     }
 

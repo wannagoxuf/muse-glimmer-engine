@@ -2265,7 +2265,7 @@ static void llama_mask_verify_check(ggml_cgraph * gf, ggml_backend_sched_t sched
     static int64_t n_nodes     = 0;
     static int64_t n_bad_nodes = 0;
     static int64_t n_bad_elems = 0;
-    static int64_t form_count[16][8] = {};   // [flags & 15][n_slices]: which mask forms were checked
+    static int64_t form_count[32][8] = {};   // [flags & 31][n_slices]: which mask forms were checked
 
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         ggml_tensor * t = ggml_graph_node(gf, i);
@@ -2274,7 +2274,7 @@ static void llama_mask_verify_check(ggml_cgraph * gf, ggml_backend_sched_t sched
         }
 
         ++n_nodes;
-        form_count[((const int32_t *) t->op_params)[5] & 15][t->ne[3] < 8 ? t->ne[3] : 7]++;
+        form_count[((const int32_t *) t->op_params)[5] & 31][t->ne[3] < 8 ? t->ne[3] : 7]++;
 
         const size_t nbytes = ggml_nbytes(t);
         std::vector<uint8_t> dev(nbytes);
@@ -2323,7 +2323,7 @@ static void llama_mask_verify_check(ggml_cgraph * gf, ggml_backend_sched_t sched
     if (n_nodes && (n_nodes <= 8 || n_bad_nodes || n_nodes % 64 == 0)) {
         fprintf(stderr, "[mask-verify] so far: nodes=%lld bad_nodes=%lld bad_elems=%lld\n",
                 (long long) n_nodes, (long long) n_bad_nodes, (long long) n_bad_elems);
-        for (int f = 0; f < 16; ++f) {
+        for (int f = 0; f < 32; ++f) {
             for (int sl = 0; sl < 8; ++sl) {
                 if (form_count[f][sl]) {
                     fprintf(stderr, "[mask-verify]   form flags=%d n_slices=%d: nodes=%lld\n",
