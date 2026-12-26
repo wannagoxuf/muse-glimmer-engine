@@ -4814,15 +4814,20 @@ private:
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        // [gap-probe] per-batch breakdown of render/decode/post_decode, GLIMMER_GAP_PROBE=1
+        static const int g_gap_probe = getenv("GLIMMER_GAP_PROBE") ? atoi(getenv("GLIMMER_GAP_PROBE")) : 0;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            const int64_t t_gap0 = g_gap_probe ? ggml_time_us() : 0;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 ggml_lprof_since("3_loop");
                 batch.render(off, n_tokens);
+                const int64_t t_gap1 = g_gap_probe ? ggml_time_us() : 0;
                 bool ok = decode(n_batch, off);
+                const int64_t t_gap2 = g_gap_probe ? ggml_time_us() : 0;
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4851,6 +4856,13 @@ private:
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+            if (g_gap_probe) {
+                const int64_t t_gap3 = ggml_time_us();
+                if (t_gap3 - t_gap0 > 50000) {
+                    fprintf(stderr, "[gap] off=%d n=%d render=%.1f decode=%.1f post=%.1f total=%.1f ms\n",
+                            off, n_tokens, (t_gap1 - t_gap0)/1e3, (t_gap2 - t_gap1)/1e3, (t_gap3 - t_gap2)/1e3, (t_gap3 - t_gap0)/1e3);
+                }
             }
         }
     }
