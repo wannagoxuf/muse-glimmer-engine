@@ -2782,13 +2782,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     struct Gp3 {
         bool on = false; const char * ph = "?"; int n_tok = 0;
         int64_t t0 = 0, t1_bi = 0, t1_sr = 0, t1_mu = 0, t1_ib = 0, t1_ev = 0, t1_pu = 0;
+        int64_t t1_slot = 0, t1_injw = 0, t1_readw = 0;
         ~Gp3() {
             if (!on || n_tok < 64) return;
             const int64_t now = ggml_time_us();
-            fprintf(stderr, "[gap3] ph=%s n=%d binit=%.2f sres=%.2f mupd=%.2f ibatch=%.2f evwait=%.2f pubatch=%.2f tail=%.2f total=%.2f ms\n",
+            fprintf(stderr, "[gap3] ph=%s n=%d binit=%.2f sres=%.2f mupd=%.2f ibatch=%.2f evwait=%.2f(slot=%.2f injw=%.2f readw=%.2f) pubatch=%.2f tail=%.2f total=%.2f ms\n",
                     ph, n_tok, (t1_bi - t0)/1e3, (t1_sr - t1_bi)/1e3, (t1_mu - t1_sr)/1e3,
-                    (t1_ib - t1_mu)/1e3, (t1_ev - t1_ib)/1e3, (t1_pu - t1_ev)/1e3,
-                    (now - t1_pu)/1e3, (now - t0)/1e3);
+                    (t1_ib - t1_mu)/1e3, (t1_ev - t1_ib)/1e3,
+                    (t1_slot - t1_ib)/1e3, (t1_injw - t1_slot)/1e3, (t1_ev - t1_readw)/1e3,
+                    (t1_pu - t1_ev)/1e3, (now - t1_pu)/1e3, (now - t0)/1e3);
         }
     } g_gp3;
     if (g_gp3_env) {
@@ -3019,6 +3021,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         slot.ctx = this;
         sched_slot_swap(slot.i);
     }
+    if (g_gp3.on) {
+        g_gp3.t1_slot = ggml_time_us();
+    }
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -3037,9 +3042,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             inject_src->synchronize();
         }
     }
+    if (g_gp3.on) {
+        g_gp3.t1_injw = ggml_time_us();
+    }
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         // do not overwrite rows the reader has not consumed yet
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+    }
+    if (g_gp3.on) {
+        g_gp3.t1_readw = ggml_time_us();
     }
 
     // ordering for the h_nextn device buffer, as for the layer input buffer
