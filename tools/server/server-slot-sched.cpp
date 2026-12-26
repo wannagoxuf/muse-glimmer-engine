@@ -731,6 +731,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    common_state_hint_hugepage(state_data_tgt);
+    common_state_hint_hugepage(state_data_dft);
+
     states.push_back({
         /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {

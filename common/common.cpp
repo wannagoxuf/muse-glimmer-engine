@@ -34,6 +34,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#endif
+
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -2985,6 +2989,34 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
+#include <cstdint>
+#include <cstdlib>
+
+// A state buffer is filled exactly once, right after it is allocated, and common_state_data does not touch its
+// pages on resize. On 4 KiB pages that first write is page-fault bound: measured about 0.9 GB/s, so archiving a
+// 200K-token session spends 1.6 s of its 1.66 s in faults while the device-to-host copies take 45 ms, and every
+// context checkpoint loses most of its target step the same way. Huge pages cut the number of faults 512x
+// (first write measured at 17 GB/s). The host runs transparent huge pages in madvise mode, so the hint is
+// required. madvise takes page-aligned addresses only: the block starts behind a 16-byte malloc header, and an
+// unaligned hint fails with EINVAL. GLIMMER_STATE_HUGEPAGE=0 leaves the pages as they are.
+void common_state_hint_hugepage(common_state_data & data) {
+#if defined(__linux__) || defined(__ANDROID__)
+    static const bool enable = [] { const char * e = getenv("GLIMMER_STATE_HUGEPAGE"); return e == nullptr || atoi(e) != 0; }();
+
+    if (!enable || data.empty()) {
+        return;
+    }
+
+    const uintptr_t beg = ((uintptr_t) data.data() + 4095) & ~(uintptr_t) 4095;
+    const uintptr_t end =  (uintptr_t) data.data() + data.size();
+    if (end > beg) {
+        madvise((void *) beg, end - beg, MADV_HUGEPAGE);
+    }
+#else
+    GGML_UNUSED(data);
+#endif
+}
+
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2996,6 +3028,7 @@ void common_prompt_checkpoint::update_tgt(
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_tgt.resize(ckpt_size);
+    common_state_hint_hugepage(data_tgt);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
@@ -3014,6 +3047,7 @@ void common_prompt_checkpoint::update_dft(
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_dft.resize(ckpt_size);
+    common_state_hint_hugepage(data_dft);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {

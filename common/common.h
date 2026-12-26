@@ -1403,6 +1403,9 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// ask for huge pages behind a state buffer that is about to be filled for the first time (see the definition)
+void common_state_hint_hugepage(common_state_data & data);
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
