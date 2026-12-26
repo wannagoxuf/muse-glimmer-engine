@@ -2777,12 +2777,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
+    // [gap-probe3] decode 内部分段（RAII，覆盖全部 return 路径；n>=64 打行）
+    static const int g_gp3_env = getenv("GLIMMER_GAP_PROBE") ? atoi(getenv("GLIMMER_GAP_PROBE")) : 0;
+    struct Gp3 {
+        bool on = false; const char * ph = "?"; int n_tok = 0;
+        int64_t t0 = 0, t1_bi = 0, t1_sr = 0, t1_mu = 0, t1_ib = 0, t1_ev = 0, t1_pu = 0;
+        ~Gp3() {
+            if (!on || n_tok < 64) return;
+            const int64_t now = ggml_time_us();
+            fprintf(stderr, "[gap3] ph=%s n=%d binit=%.2f sres=%.2f mupd=%.2f ibatch=%.2f evwait=%.2f pubatch=%.2f tail=%.2f total=%.2f ms\n",
+                    ph, n_tok, (t1_bi - t0)/1e3, (t1_sr - t1_bi)/1e3, (t1_mu - t1_sr)/1e3,
+                    (t1_ib - t1_mu)/1e3, (t1_ev - t1_ib)/1e3, (t1_pu - t1_ev)/1e3,
+                    (now - t1_pu)/1e3, (now - t0)/1e3);
+        }
+    } g_gp3;
+    if (g_gp3_env) {
+        g_gp3.on = true;
+        g_gp3.t0 = ggml_time_us();
+    }
     if (has_embd_row && !supports_embd_row()) {
         LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", __func__);
         return -1;
     }
 
     const char * lph = has_embd_row ? "inj" : cparams.ctx_other ? "dft" : "tgt";
+    if (g_gp3.on) {
+        g_gp3.ph = lph;
+    }
     ggml_lprof_phase(lph);
     ggml_lprof_scope lp_prep(lph, "1_prep_batch_kv");
 
@@ -2844,6 +2865,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+    if (g_gp3.on) {
+        g_gp3.t1_bi = ggml_time_us();
+        g_gp3.n_tok = (int) n_tokens_all;
+    }
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
     if (output_all) {
@@ -2904,11 +2929,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
 
     sched_reserve(!inject_queued);
+    if (g_gp3.on) {
+        g_gp3.t1_sr = ggml_time_us();
+    }
 
     bool did_optimize = false;
 
     // handle any pending shifts/copies
     memory_update(false);
+    if (g_gp3.on) {
+        g_gp3.t1_mu = ggml_time_us();
+    }
 
     llama_memory_context_ptr mctx;
 
@@ -2953,6 +2984,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         break;
+    }
+    if (g_gp3.on) {
+        g_gp3.t1_ib = ggml_time_us();
     }
 
     // reserve output buffer
@@ -3018,6 +3052,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    if (g_gp3.on) {
+        g_gp3.t1_ev = ggml_time_us();
     }
 
     do {
@@ -3230,6 +3268,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
         if (ggml_lprof_on() && ggml_lprof_mode() >= 2) { ggml_backend_sched_synchronize(sched.get()); }
     } while (mctx->next());
+    if (g_gp3.on) {
+        g_gp3.t1_pu = ggml_time_us();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);

@@ -1212,6 +1212,14 @@ public:
             return true;
         }
 
+        // [gap-probe4] DFlash process() 内部：llama_process(ctx_dft) 合计
+        static const int g_gp4_env = getenv("GLIMMER_GAP_PROBE") ? atoi(getenv("GLIMMER_GAP_PROBE")) : 0;
+        const bool g_gp4 = g_gp4_env != 0;
+        const int64_t g_gp4_t0 = g_gp4 ? ggml_time_us() : 0;
+        int64_t g_gp4_lp = 0;
+        int g_gp4_calls = 0;
+        int g_gp4_rows = 0;
+
         // Target prefill may contain token IDs or multimodal embeddings. Both
         // produce the target-layer features used to seed the draft KV cache, so
         // embeddings are injected too, except the pinned ones skipped below.
@@ -1285,7 +1293,13 @@ public:
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
+                    const int64_t g_gp4_l0 = g_gp4 ? ggml_time_us() : 0;
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (g_gp4) {
+                        g_gp4_lp += ggml_time_us() - g_gp4_l0;
+                        g_gp4_calls++;
+                        g_gp4_rows += n_chunk;
+                    }
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                                 __func__, rc, (int) n_chunk, (int) offset);
@@ -1316,12 +1330,24 @@ public:
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                const int64_t g_gp4_l0 = g_gp4 ? ggml_time_us() : 0;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (g_gp4) {
+                    g_gp4_lp += ggml_time_us() - g_gp4_l0;
+                    g_gp4_calls++;
+                    g_gp4_rows += n_chunk;
+                }
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
+                if (g_gp4) {
+                    fprintf(stderr, "[gap4] rows=%d chunks=%d lp_total=%.2f prep=%.2f total=%.2f ms\n",
+                            g_gp4_rows, g_gp4_calls, g_gp4_lp/1e3,
+                            (ggml_time_us() - g_gp4_t0 - g_gp4_lp)/1e3, (ggml_time_us() - g_gp4_t0)/1e3);
+                }
+
                 store_context_features(seq_id, n_chunk);
             }
         }
