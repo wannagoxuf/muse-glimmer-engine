@@ -637,9 +637,9 @@ static std::string server_prompt_cache_disk_compat_impl(const common_params & pa
     std::string buf;
 
     compat_add(buf, id_tgt);
-    compat_add_file(buf, params.model.path);
-    compat_add_file(buf, params.mmproj.path);
-    compat_add_file(buf, params.speculative.draft.mparams.path);
+    compat_add_file_impl(buf, params.model.path, full_paths);
+    compat_add_file_impl(buf, params.mmproj.path, full_paths);
+    compat_add_file_impl(buf, params.speculative.draft.mparams.path, full_paths);
     compat_add(buf, (uint8_t) id_dft.has_value());
     if (id_dft) {
         compat_add(buf, *id_dft);
