@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <sstream>
 
 //
 // server_prompt
@@ -169,8 +170,13 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & compat_legacy, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), compat_legacy(compat_legacy), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+// the signature of a file this server reads: the current one, or an older one listed in GLIMMER_DISK_COMPAT_EXTRA
+static bool compat_is_readable(const std::string & compat, const std::vector<std::string> & compat_extra, const std::string & prefix) {
+    return prefix == compat || std::find(compat_extra.begin(), compat_extra.end(), prefix) != compat_extra.end();
+}
+
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, std::vector<std::string> compat_extra, size_t limit_size, bool has_mtmd)
+        : dir(dir), compat(compat), compat_extra(std::move(compat_extra)), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
         return;
@@ -188,9 +194,11 @@ server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, cons
                 prefixes[name.substr(0, 16)]++;
             }
         }
-        SRV_WRN(" [compat-debug] compat=%s legacy=%s dir=%s\n", compat.c_str(), compat_legacy.c_str(), this->dir.string().c_str());
+        SRV_WRN(" [compat-debug] compat=%s dir=%s\n", compat.c_str(), this->dir.string().c_str());
         for (const auto & kv : prefixes) {
-            SRV_WRN(" [compat-debug]   prefix %s: %d files\n", kv.first.c_str(), kv.second);
+            const bool readable = compat_is_readable(compat, this->compat_extra, kv.first);
+            SRV_WRN(" [compat-debug]   prefix %s: %d files%s\n", kv.first.c_str(), kv.second,
+                    readable ? "" : " (not read: another signature, see GLIMMER_DISK_COMPAT_EXTRA)");
         }
     }
     refresh();
@@ -235,9 +243,10 @@ void server_prompt_cache_disk::refresh() {
         entry.size   = size_file;
         entry.t_used = file.last_write_time(ec);
 
-        // both the current signature and the pre-12-26 one (files written through the very same
-        // paths before the directory prefix was dropped from the signature)
-        if (string_starts_with(name, compat + "-") || string_starts_with(name, compat_legacy + "-")) {
+        // the current signature and the older ones listed in GLIMMER_DISK_COMPAT_EXTRA. A listed file
+        // whose header does not parse is removed below, so a signature is listed only after checking
+        // that its files have the format this server reads.
+        if (compat_is_readable(compat, compat_extra, name.substr(0, 16))) {
             const auto it = std::find_if(known.begin(), known.end(), [&entry](const auto & cur) {
                 return cur.name == entry.name && cur.size == entry.size;
             });
@@ -618,28 +627,29 @@ static void compat_add(std::string & buf, const std::string & value) {
 }
 
 // a file is known by its name, size and time, reading a model to hash it takes too long.
-// the directory prefix is deliberately left out of the current signature: reaching the same files
-// through another path (a moved models directory, a symlinked prod root) must not invalidate the
-// on-disk cache. full_paths = true gives the pre-12-26 signature, so the caches written before the
-// change (same files reached through the same paths) stay readable.
-static void compat_add_file_impl(std::string & buf, const std::string & path, bool full_paths) {
+// the directory is deliberately left out: reaching the same files through another path (a moved
+// models directory, a symlinked prod root) must not invalidate the on-disk cache.
+static void compat_add_file(std::string & buf, const std::string & path) {
     std::error_code ec;
-    compat_add(buf, path.empty() ? std::string() : (full_paths ? path : fs::path(path).filename().string()));
+    compat_add(buf, path.empty() ? std::string() : fs::path(path).filename().string());
     compat_add(buf, (uint64_t) (path.empty() ? 0 : fs::file_size(path, ec)));
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-static void compat_add_file(std::string & buf, const std::string & path) {
-    compat_add_file_impl(buf, path, false);
-}
-
-static std::string server_prompt_cache_disk_compat_impl(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft, bool full_paths) {
+// what makes a saved state unusable when it changes, and nothing else. Every input added here changes
+// the signature and with it leaves every file on disk unreadable: add one only for a change that really
+// makes old states wrong (the KV tensor types are here for that reason, a q8_0 state is not an f16
+// one), never to tell builds or configurations apart. The same holds for the state layout id, see
+// llama_state_seq_layout_id.
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
     std::string buf;
 
     compat_add(buf, id_tgt);
-    compat_add_file_impl(buf, params.model.path, full_paths);
-    compat_add_file_impl(buf, params.mmproj.path, full_paths);
-    compat_add_file_impl(buf, params.speculative.draft.mparams.path, full_paths);
+    compat_add(buf, (int32_t) params.cache_type_k);
+    compat_add(buf, (int32_t) params.cache_type_v);
+    compat_add_file(buf, params.model.path);
+    compat_add_file(buf, params.mmproj.path);
+    compat_add_file(buf, params.speculative.draft.mparams.path);
     compat_add(buf, (uint8_t) id_dft.has_value());
     if (id_dft) {
         compat_add(buf, *id_dft);
@@ -650,12 +660,12 @@ static std::string server_prompt_cache_disk_compat_impl(const common_params & pa
     }
 
     for (const auto & lora : params.lora_adapters) {
-        compat_add_file_impl(buf, lora.path, full_paths);
+        compat_add_file(buf, lora.path);
         compat_add(buf, lora.scale);
     }
 
     for (const auto & cvec : params.control_vectors) {
-        compat_add_file_impl(buf, cvec.fname, full_paths);
+        compat_add_file(buf, cvec.fname);
         compat_add(buf, cvec.strength);
     }
     compat_add(buf, params.control_vector_layer_start);
@@ -666,14 +676,37 @@ static std::string server_prompt_cache_disk_compat_impl(const common_params & pa
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
-    return server_prompt_cache_disk_compat_impl(params, id_tgt, id_dft, false);
-}
+// signatures of files written before the inputs of the signature last changed, so that those files
+// stay readable: GLIMMER_DISK_COMPAT_EXTRA="sig1,sig2", 16 hex digits each.
+std::vector<std::string> server_prompt_cache_disk_compat_extra() {
+    static const std::regex re_sig("[0-9a-f]{16}");
 
-// the signature the files were written with before the path was dropped from it; those files stay
-// readable as long as they were made with these parameters through these very paths
-std::string server_prompt_cache_disk_compat_legacy(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
-    return server_prompt_cache_disk_compat_impl(params, id_tgt, id_dft, true);
+    std::vector<std::string> res;
+
+    const char * env = std::getenv("GLIMMER_DISK_COMPAT_EXTRA");
+    if (env == nullptr) {
+        return res;
+    }
+
+    std::istringstream list(env);
+    std::string item;
+    while (std::getline(list, item, ',')) {
+        const auto a = item.find_first_not_of(" \t");
+        if (a == std::string::npos) {
+            continue;
+        }
+        item = item.substr(a, item.find_last_not_of(" \t") - a + 1);
+
+        if (!std::regex_match(item, re_sig)) {
+            SRV_WRN("GLIMMER_DISK_COMPAT_EXTRA: '%s' is not a 16 hex digit signature, ignored\n", item.c_str());
+            continue;
+        }
+        if (std::find(res.begin(), res.end(), item) == res.end()) {
+            res.push_back(item);
+        }
+    }
+
+    return res;
 }
 
 //
@@ -1070,6 +1103,32 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     static const bool idle_keep =
         std::getenv("GLIMMER_IDLE_KEEP") != nullptr &&
         std::atoi(std::getenv("GLIMMER_IDLE_KEEP")) != 0;
+
+    // [glimmer-sticky-guard] is it worth sending the task to a slot that holds the residue of another
+    // request, i.e. one the task does not simply continue?
+    //   f_sim  = lcp / n_task     how much of the task the residue already covers
+    //   f_keep = lcp / n_residue  how much of the residue the task keeps following
+    // The similarity thresholds below divide by the task length, so a short task passes them with a few
+    // dozen shared opening tokens (41 of 157 = 0.26 > 0.10). Taking that slot then archives the whole
+    // residue - seconds for a long session - before a request that needed two seconds can start, and the
+    // session that owns the residue has to restore it elsewhere on its next turn. Such slots do not take
+    // part in the similarity choice: the task goes to a slot it does continue, if there is one, or to the
+    // idle slot with the smallest residue. GLIMMER_STICKY_GUARD=0 restores the plain similarity choice.
+    static const bool sticky_guard =
+        std::getenv("GLIMMER_STICKY_GUARD") == nullptr || std::atoi(std::getenv("GLIMMER_STICKY_GUARD")) != 0;
+    // the task continues the slot's own session: nothing of the residue is archived
+    static constexpr float F_KEEP_CONT = 0.5f;
+    // almost the whole task is already computed: archiving the residue is worth what it saves
+    static constexpr float F_SIM_FULL  = 0.9f;
+    const auto worthwhile = [n_task = task.tokens.size()](size_t lcp, size_t n_residue) {
+        return n_task == 0 || n_residue == 0
+            || float(lcp) / n_residue >= F_KEEP_CONT
+            || float(lcp) / n_task   >= F_SIM_FULL;
+    };
+    // a similar slot was passed over because taking it was not worth it
+    bool guard_hit = false;
+    int guard_slot = -1;
+
     if (slot_sticky && task.id_slot == -1) {
         const server_slot_info * sticky_best = nullptr;
         size_t lcp_best = 0;
@@ -1081,6 +1140,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
             const size_t lcp = slot.prompt->tokens.get_common_prefix(task.tokens);
+
+            // similar in the opening tokens only: not a slot the task continues (see sticky-guard)
+            if (sticky_guard && float(lcp) > slot_prompt_similarity * task.tokens.size()
+                    && !worthwhile(lcp, slot.prompt->tokens.size())) {
+                guard_hit = true;
+                guard_slot = slot.id;
+                continue;
+            }
+
             if (lcp > lcp_best) {
                 lcp_best = lcp;
                 sticky_best = &slot;
@@ -1152,6 +1220,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
             const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
+            // similar in the opening tokens only: not a slot the task continues (see sticky-guard)
+            if (sticky_guard && task.id_slot == -1 && f_sim_cur > slot_prompt_similarity
+                    && !worthwhile(lcp_len, tokens.size())) {
+                guard_hit = true;
+                guard_slot = slot.id;
+                SLT_TRC(slot, " - skipping, taking it would archive %zu residue tokens for %zu shared tokens\n", tokens.size(), lcp_len);
+                continue;
+            }
+
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
 
             // select the current slot if the criteria match
@@ -1193,6 +1270,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
             const size_t lcp_busy = slot.prompt->tokens.get_common_prefix(task.tokens);
             const float f_sim_busy = float(lcp_busy) / task.tokens.size();
+
+            // similar in the opening tokens only: do not wait for it (see sticky-guard)
+            if (sticky_guard && f_sim_busy > slot_prompt_similarity && !worthwhile(lcp_busy, slot.prompt->tokens.size())) {
+                continue;
+            }
+
             if (f_sim_busy > f_sim_busy_best && f_sim_busy > slot_prompt_similarity) {
                 f_sim_busy_best = f_sim_busy;
                 busy_best = &slot;
@@ -1217,7 +1300,21 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         if (!free_slots.empty()) {
             ret = free_slots[0];
 
-            SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
+            // [glimmer-sticky-guard] the task was kept away from a similar slot it does not continue: the idle
+            // slot with the smallest residue costs the least, its residue is archived before the task starts
+            // and restored for its owner later, both in proportion to its size
+            if (guard_hit) {
+                for (const auto & slot : slots) {
+                    if (!slot.is_processing && slot.prompt->n_tokens() < ret->prompt->n_tokens()) {
+                        ret = &slot;
+                    }
+                }
+                SRV_INF("sticky-guard: task %d shares opening tokens with slot %d only, taking the idle slot with the smallest residue\n",
+                        task.id, guard_slot);
+                SLT_INF(*ret, "selected by sticky-guard, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
+            } else {
+                SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
+            }
 
             update_cache = true;
         }

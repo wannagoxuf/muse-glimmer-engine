@@ -178,6 +178,12 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // callers must also check the model weights and adapters
 LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 
+// the layout contract of a saved sequence state: the state file format, the model architecture, the
+// context type and the RoPE settings - never an implementation detail (see its definition).
+// The server derives the name of its on-disk prompt cache files from it, so a change invalidates
+// every saved state on disk.
+LLAMA_API uint64_t llama_state_seq_layout_id(const llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);

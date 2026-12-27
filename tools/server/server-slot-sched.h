@@ -106,10 +106,10 @@ struct server_prompt_cache_disk_entry {
 };
 
 struct server_prompt_cache_disk {
-    // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
-    // compat_legacy: the pre-12-26 signature, files with this prefix are read too (see compat_add_file_impl)
+    // compat: 16 hex chars, the signature new files are written with (see server_prompt_cache_disk_compat)
+    // compat_extra: signatures of older files that are still read; files of any other signature are left alone
     // limit_size: in bytes, 0 = no limit
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & compat_legacy,
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, std::vector<std::string> compat_extra,
             size_t limit_size, bool has_mtmd);
 
     // the files as of the last operation, another server can change them at any time
@@ -155,7 +155,7 @@ private:
 
     std::filesystem::path dir;
     std::string compat;
-    std::string compat_legacy; // the pre-12-26 signature, files with this prefix are read too
+    std::vector<std::string> compat_extra; // older signatures, files with these prefixes are read too
     size_t limit_size;
     bool has_mtmd;
 
@@ -168,11 +168,15 @@ private:
     server_prompt_cache_disk_stats stats;
 };
 
-// id of everything that makes a saved state unusable when it changes
+// the signature of the files this server writes: everything that makes a saved state unusable when it
+// changes - the model, mmproj and draft files, the state layout, the KV tensor types, the adapters - and
+// nothing else. A change to what goes into it leaves every file on disk unreadable: list the signature
+// the old files were written with in GLIMMER_DISK_COMPAT_EXTRA so they stay readable.
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
-// the pre-12-26 signature (full paths); files written with it through the same paths stay readable
-std::string server_prompt_cache_disk_compat_legacy(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+// the older signatures listed in GLIMMER_DISK_COMPAT_EXTRA (16 hex digits, comma separated); malformed
+// entries are dropped with a warning
+std::vector<std::string> server_prompt_cache_disk_compat_extra();
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {

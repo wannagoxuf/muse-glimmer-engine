@@ -2030,11 +2030,13 @@ private:
 
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
 
-                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
-                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+                // the file signature follows the layout contract, not llama_state_seq_compat_id: an
+                // implementation change of the latter must not leave every saved state unreadable
+                const auto id_tgt = llama_state_seq_layout_id(ctx_tgt);
+                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_layout_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft),
-                        server_prompt_cache_disk_compat_legacy(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                        server_prompt_cache_disk_compat_extra(), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }

@@ -4169,6 +4169,53 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     return io.hash;
 }
 
+// [no-recompute] the layout contract of a saved sequence state, kept apart from llama_state_seq_compat_id
+// because the server names its on-disk prompt cache files with it. It must change when, and only when,
+// saved states stop being usable: the state file format, the model architecture, the context type, the
+// RoPE settings. It must NOT change with an implementation detail - how an id is computed, how tensors
+// are copied, how batches are scheduled -: every change leaves every saved state on disk unreadable and
+// every returning session is recomputed from scratch (folding the KV runtime state in, upstream
+// #34199, and taking it back out again did exactly that). The KV tensor types and the model files are
+// added by the caller.
+uint64_t llama_state_seq_layout_id(const llama_context * ctx) {
+    const auto & model   = ctx->get_model();
+    const auto & cparams = ctx->get_cparams();
+
+    llama_io_write_layout io;
+    const auto add = [&io](const auto & value) {
+        io.write(&value, sizeof(value));
+    };
+
+    add((uint32_t) LLAMA_STATE_SEQ_VERSION);
+    add(model.arch);
+    add(cparams.ctx_type);
+    add(cparams.n_rs_seq);
+    add(cparams.causal_attn);
+    add(cparams.rope_freq_base);
+    add(cparams.rope_freq_scale);
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        const auto rp = model.get_rope_params(cparams, il);
+        add(il);
+        add(rp.n_rot);
+        add(rp.n_offs);
+        add(rp.type);
+        add(rp.n_ctx_orig);
+        add(rp.freq_base);
+        add(rp.freq_scale);
+        add(rp.ext_factor);
+        add(rp.attn_factor);
+        add(rp.beta_fast);
+        add(rp.beta_slow);
+        io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    }
+
+    return io.hash;
+}
+
 class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
