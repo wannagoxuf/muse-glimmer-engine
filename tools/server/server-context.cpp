@@ -5678,6 +5678,13 @@ private:
                                     GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
                                 }
 
+                                static const bool reuse_probe = [] { const char * e = getenv("GLIMMER_CKPT_PROBE"); return e && atoi(e) != 0; }();
+                                if (reuse_probe) {
+                                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                                    SLT_WRN(slot, "[ckpt] REUSECHK n_past = %d, task.n_tokens = %d, prompt.n_tokens = %d, pos_min = %d, pos_max = %d, n_swa = %d, has_new_tokens = %d, n_ckpt = %zu\n",
+                                            n_past, slot.task->n_tokens(), (int) slot.prompt.tokens.size(), pos_min, pos_max, n_swa, (int) has_new_tokens, slot.prompt.checkpoints.size());
+                                }
+
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
                                 if (slots_debug) {

@@ -496,9 +496,23 @@ static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_k
     return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
 }
 
+// for a disk entry the same common prefix from a shorter file is the better match: the request is then either
+// its exact length or continues past it. A longer entry with the same prefix leaves the request a prefix of the
+// cache, which the reuse logic cannot handle for every model (a full recompute on a sliding-window model).
+static bool is_better_disk_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best, size_t lcp_min) {
+    if (f_keep < 0.25f || lcp <= lcp_min) {
+        return false;
+    }
+    if (lcp == lcp_best) {
+        return f_keep > f_keep_best;
+    }
+    return f_keep > f_keep_best && lcp > lcp_best;
+}
+
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min + min_tokens;
+    const size_t n_prefix_min_req = n_prefix_best;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         const size_t n_cur = it->tokens.size();
@@ -508,7 +522,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+        if (is_better_disk_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min, n_prefix_min_req)) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
