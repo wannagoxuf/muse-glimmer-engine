@@ -2992,6 +2992,148 @@ void common_prompt_checkpoint::update_pos(
 #include <cstdint>
 #include <cstdlib>
 
+#if defined(__linux__) || defined(__ANDROID__)
+#include <cstring>
+#include <mutex>
+#include <vector>
+#include <sys/mman.h>
+#endif
+
+// [M33b] see the pool comment in common.h. Blocks carry a 64-byte header with the real mmap
+// size: a vector hands deallocate() only its element count, but take() may have handed out a
+// larger pooled block, and give() must return the block at its true size to keep the pool
+// reusable across differently-sized archives. The header sits behind a page-aligned mmap
+// start, so the 64-byte offset keeps the returned pointer 16-byte aligned for any use.
+namespace {
+
+constexpr size_t common_state_pool_hdr = 64;
+
+struct common_state_pool {
+    struct block {
+        size_t    bytes;
+        uint8_t * p;
+    };
+
+    std::mutex          mtx;
+    std::vector<block>  free_blocks;
+    size_t              pooled_bytes = 0;
+    size_t              budget_bytes = 0;
+
+    common_state_pool() {
+        const char * e = getenv("GLIMMER_STATE_POOL_MIB");
+        const long   mib = e == nullptr ? 10240 : atol(e);
+
+        budget_bytes = mib > 0 ? (size_t) mib * 1024 * 1024 : 0;
+    }
+
+    // smallest free block that fits n bytes, removed from the pool; nullptr when none
+    uint8_t * take(size_t n) {
+        std::lock_guard<std::mutex> lk(mtx);
+
+        if (n == 0) {
+            return nullptr;
+        }
+
+        int best = -1;
+
+        // blocks carry the header inside "bytes", and a handout much larger than the request
+        // would let a small checkpoint pin a 4+ GiB archive block for its whole lifetime - only
+        // serve a request from a block within a 256 MiB slack of what it needs
+        for (int i = 0; i < (int) free_blocks.size(); ++i) {
+            if (free_blocks[i].bytes >= n + common_state_pool_hdr) {
+                // big requests tolerate proportionally larger slack (archive sizes vary by
+                // hundreds of MiB between sessions), small ones stay pinned to small blocks
+                const size_t slack = free_blocks[i].bytes - n;
+                const size_t max_slack = std::max<size_t>(256u << 20, n / 4);
+                if (slack <= max_slack && (best == -1 || free_blocks[i].bytes < free_blocks[best].bytes)) {
+                    best = i;
+                }
+            }
+        }
+
+        if (best == -1) {
+            // no pooled block fits: mmap a fresh one and touch every page. sequential memset
+            // writes run at ~17 GB/s; leaving the pages untouched would push the first D2H into
+            // them onto the page-fault path (~0.7-0.9 GB/s at 4 KiB granularity)
+            const size_t real = n + common_state_pool_hdr;
+            void * v = mmap(nullptr, real, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (v == MAP_FAILED) {
+                throw std::bad_alloc();
+            }
+
+            uint8_t * base = (uint8_t *) v;
+
+            const uintptr_t beg = ((uintptr_t) base + 4095) & ~(uintptr_t) 4095;
+            const uintptr_t end = (uintptr_t) base + real;
+            if (end > beg) {
+                madvise((void *) beg, end - beg, MADV_HUGEPAGE);
+            }
+            memset(base, 0, real);
+            memcpy(base, &real, sizeof(real)); // header last: the pre-touch memset would wipe it
+
+            return base + common_state_pool_hdr;
+        }
+
+        uint8_t * p = free_blocks[best].p;
+        pooled_bytes -= free_blocks[best].bytes;
+        free_blocks.erase(free_blocks.begin() + best);
+
+        return p;
+    }
+
+    void give(uint8_t * p, size_t bytes) {
+        if (p == nullptr || bytes == 0) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lk(mtx);
+
+        // a pooled handout may be larger than the vector that used it - recover the real size
+        size_t real = bytes;
+        memcpy(&real, p - common_state_pool_hdr, sizeof(real));
+        if (real < bytes + common_state_pool_hdr) {
+            real = bytes + common_state_pool_hdr; // never pooled before (defensive; fresh mmap blocks carry the header too)
+        }
+
+        if (budget_bytes == 0 || real > budget_bytes) {
+            munmap(p - common_state_pool_hdr, real);
+            return;
+        }
+
+        // keep the pool within budget: evict the smallest pooled blocks until this one fits
+        while (pooled_bytes + real > budget_bytes && !free_blocks.empty()) {
+            int smallest = 0;
+            for (int i = 1; i < (int) free_blocks.size(); ++i) {
+                if (free_blocks[i].bytes < free_blocks[smallest].bytes) {
+                    smallest = i;
+                }
+            }
+
+            munmap(free_blocks[smallest].p, free_blocks[smallest].bytes);
+            pooled_bytes -= free_blocks[smallest].bytes;
+            free_blocks.erase(free_blocks.begin() + smallest);
+        }
+
+        pooled_bytes += real;
+        free_blocks.push_back({ real, p });
+    }
+};
+
+common_state_pool & common_state_pool_instance() {
+    static common_state_pool pool;
+    return pool;
+}
+
+} // namespace
+
+uint8_t * common_state_pool_take(size_t bytes) {
+    return common_state_pool_instance().take(bytes);
+}
+
+void common_state_pool_give(uint8_t * p, size_t bytes) {
+    common_state_pool_instance().give(p, bytes);
+}
+
 // A state buffer is filled exactly once, right after it is allocated, and common_state_data does not touch its
 // pages on resize. On 4 KiB pages that first write is page-fault bound: measured about 0.9 GB/s, so archiving a
 // 200K-token session spends 1.6 s of its 1.66 s in faults while the device-to-host copies take 45 ms, and every

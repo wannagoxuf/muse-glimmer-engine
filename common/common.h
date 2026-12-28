@@ -1374,6 +1374,19 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// [M33b] pooled state buffers, shared by every common_state_data (archive targets, checkpoints).
+// A state buffer is written once and dropped soon after; with the plain glibc path each 4+ GiB
+// archive is a fresh mmap whose pages fault in at ~0.7-0.9 GB/s while the D2H copies themselves
+// take ~4-5 GB/s (measured: same-size archives at 665 MB/s and 3.87 GB/s in one process - the
+// second one is fast only because glibc happened to hand back the same warm pages). The pool
+// makes that reuse a mechanism: take() returns a pooled block with resident pages when one fits,
+// give() returns the block to the pool instead of unmapping it (up to GLIMMER_STATE_POOL_MIB,
+// default 10240 = 10 GiB, enough for one large archive buffer plus checkpoint blocks). A fresh
+// block is page-touched with memset before it leaves the pool (sequential writes at ~17 GB/s),
+// so the first D2H into it never walks the fault path.
+uint8_t * common_state_pool_take(size_t bytes);
+void common_state_pool_give(uint8_t * p, size_t bytes);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1396,6 +1409,16 @@ struct common_no_init_allocator : std::allocator<T> {
 
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
+    }
+#elif defined(__linux__) || defined(__ANDROID__)
+    // [M33b] pooled: a glibc malloc of several GiB goes through mmap/munmap anyway, so route it
+    // through the pool instead and keep the pages resident across archives/checkpoints
+    T * allocate(size_t n) {
+        return (T *) common_state_pool_take(n * sizeof(T));
+    }
+
+    void deallocate(T * p, size_t n) {
+        common_state_pool_give((uint8_t *) p, n * sizeof(T));
     }
 #endif
 };
