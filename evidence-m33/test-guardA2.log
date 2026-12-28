@@ -1,0 +1,100 @@
+0.00.269.528 I srv  llama_server: initializing ...
+0.00.269.545 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.325.454 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.330.640 I srv    load_model: loading model '/D/home/wannago/work/glimmer-prod/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'
+0.00.492.439 W common_fit_params: failed to fit params to free device memory: llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort
+0.00.813.985 W load: setting token '<|message|>' (200023) attribute to USER_DEFINED (16), old attributes: 8
+0.00.817.219 W load: setting token '<|start|>' (200022) attribute to USER_DEFINED (16), old attributes: 8
+0.08.405.506 W llama_context: n_ctx_seq (1258496) > n_ctx_train (1048576) -- possible training context overflow
+0.08.952.923 I cmn          init: llama threadpool init, n_threads = 24
+0.09.048.468 I common_speculative_init_result: loading draft model '/D/home/wannago/work/glimmer-prod/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'
+0.09.254.075 W load: setting token '<|message|>' (200023) attribute to USER_DEFINED (16), old attributes: 8
+0.09.257.307 W load: setting token '<|start|>' (200022) attribute to USER_DEFINED (16), old attributes: 8
+0.09.988.377 W llama_context: n_ctx_seq (1258496) > n_ctx_train (1048576) -- possible training context overflow
+0.10.507.538 I srv    load_model: loaded multimodal model, '/D/home/wannago/work/glimmer-prod/models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf'
+0.10.507.570 W srv    load_model: the slot context (1258496) exceeds the training context of the model (1048576) - capping
+0.10.540.761 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 1048576, kv_unified = 'true'
+0.10.540.815 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.10.540.818 I common_speculative_impl_draft_dflash: - n_max=15, n_min=0, p_min=0.00
+0.10.540.819 I common_speculative_impl_draft_dflash: - block_size=16, mask_token_id=201818, n_extract=5
+0.10.541.485 I init: DFlash target features via device buffer
+0.10.908.981 I srv    load_model: load_model: M22 prewarm: compute buffers reserved, took 367.48 ms
+0.10.971.698 I srv    load_model: prompt sharing between slots is disabled: not supported with a sliding window, it needs --swa-full
+0.10.971.751 W srv    load_model: --cache-disk is experimental, its behavior and file format can change in the future
+0.10.971.955 W srv  server_promp:  [compat-debug] compat=7c1c05c23790afe7 dir=/D/home/wannago/work/tmp-m33/cache
+0.10.971.958 W srv  server_promp:  [compat-debug]   prefix a29abaaaf7bb2084: 1 files
+0.10.984.695 I srv  server_promp: disk prompt cache '/D/home/wannago/work/tmp-m33/cache': 1 prompts, 0 other files, 5155.813 MiB (limit: 0.000 MiB)
+0.10.989.523 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.10.989.571 I srv  server_run_i: model loaded
+0.10.989.855 I srv  server_on_li: listening on http://localhost:12351
+0.12.809.679 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.15.126.688 I srv          read: loaded prompt with 713308 tokens from disk, 5155.813 MiB, 'a29abaaaf7bb2084-770051a16c59b3610a716e7cfa777f3d.cache'
+[ckpt] PROMPTLOAD slot=0 lcp=713308 n_tokens=713308 find=2317.6 ms set-tgt=771.1 ms (4860.4 MiB) set-dft=247.0 ms (48.2 MiB)
+0.16.410.571 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.16.410.603 I srv    operator(): [kv-reserve] slot 0 task 0 admitted: projected 713316 / pool 1258496
+0.16.411.213 W slot   operator(): id  0 | task 0 | [ckpt] REUSECHK n_past = 713308, task.n_tokens = 713308, prompt.n_tokens = 713308, pos_min = 711260, pos_max = 713307, n_swa = 2048, has_new_tokens = 0, n_ckpt = 3
+0.16.411.302 W slot   operator(): id  0 | task 0 | need to evaluate at least 1 token for each active slot (n_past = 713308, task.n_tokens() = 713308)
+0.16.411.304 W slot   operator(): id  0 | task 0 | n_past was set to 713307
+[ckpt] CKPTPROBE tgt=49.8 dft=6.2 spec=0.0 total=56.0 ms (tgt 41.4 MiB, dft 40.0 MiB, spec 0.0 MiB)
+0.16.535.403 I slot create_check: id  0 | task 0 | context checkpoint saved (4 of 32): pos_min = 711260, pos_max = 713306, n_tokens = 713307, size = 81.446 MiB, save = 56.04 ms
+0.16.585.201 I slot print_timing: id  0 | task 0 | prompt eval time =     174.58 ms /     1 tokens (  174.58 ms per token,     5.73 tokens per second)
+0.16.585.205 I slot print_timing: id  0 | task 0 |        eval time =       0.00 ms /     1 tokens (    0.00 ms per token,     0.00 tokens per second)
+0.16.585.206 I slot print_timing: id  0 | task 0 |       total time =     174.58 ms /     2 tokens
+0.16.585.208 I slot print_timing: id  0 | task 0 |    graphs reused =          1
+0.16.585.209 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.16.600.199 I slot      release: id  0 | task 0 | stop processing: n_tokens = 713308, truncated = 0
+0.19.653.976 I srv        select: sticky-guard: task 2 shares opening tokens with slot 0 only, taking the idle slot with the smallest residue
+0.19.653.984 I slot       select: id  1 | task -1 | selected by sticky-guard, n_tokens = 0, t_last = -1
+0.19.654.024 I slot launch_slot_: id  1 | task 2 | processing task, is_child = 0
+0.19.654.038 I srv    operator(): [kv-reserve] slot 1 task 2 admitted: projected 64 / pool 1258496
+[ckpt] CKPTPROBE tgt=4.8 dft=0.6 spec=0.0 total=5.4 ms (tgt 0.9 MiB, dft 0.9 MiB, spec 0.0 MiB)
+0.19.710.427 I slot create_check: id  1 | task 2 | context checkpoint saved (1 of 32): pos_min = 0, pos_max = 43, n_tokens = 44, size = 1.752 MiB, save = 5.38 ms
+0.19.925.526 I slot print_timing: id  1 | task 2 | prompt eval time =      85.93 ms /    48 tokens (    1.79 ms per token,   558.61 tokens per second)
+0.19.925.530 I slot print_timing: id  1 | task 2 |        eval time =     185.53 ms /    16 tokens (   12.37 ms per token,    80.85 tokens per second)
+0.19.925.531 I slot print_timing: id  1 | task 2 |       total time =     271.45 ms /    64 tokens
+0.19.925.531 I slot print_timing: id  1 | task 2 |    graphs reused =          2
+0.19.925.532 I slot print_timing: id  1 | task 2 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.19.925.537 I slot print_timing: id  1 | task 2 | draft acceptance = 0.32432 (   12 accepted /    37 generated), mean len =  5.00
+0.19.925.566 I slot      release: id  1 | task 2 | stop processing: n_tokens = 63, truncated = 0
+0.23.068.612 I slot       select: id  0 | task -1 | selected slot by sticky reuse, lcp 713308 sim 1.000
+0.23.069.846 I slot       select: id  0 | task -1 | zero-copy hit: reusing in-pool residue (lcp 713308), no archive/load
+0.23.070.743 I srv  process_sing: [no-recompute] task 8 continues slot 0 in place (common prefix 713308 of 713308 residue tokens), archive skipped
+0.23.071.373 I slot launch_slot_: id  0 | task 8 | processing task, is_child = 0
+0.23.071.391 I srv    operator(): [kv-reserve] slot 0 task 8 admitted: projected 713356 / pool 1258496
+0.23.072.438 W slot   operator(): id  0 | task 8 | [ckpt] REUSECHK n_past = 713308, task.n_tokens = 713324, prompt.n_tokens = 713308, pos_min = 711261, pos_max = 713307, n_swa = 2048, has_new_tokens = 1, n_ckpt = 4
+[ckpt] CKPTPROBE tgt=82.0 dft=8.5 spec=0.0 total=90.5 ms (tgt 41.4 MiB, dft 40.0 MiB, spec 0.0 MiB)
+0.23.164.673 I slot create_check: id  0 | task 8 | context checkpoint saved (5 of 32): pos_min = 711261, pos_max = 713307, n_tokens = 713308, size = 81.446 MiB, save = 90.55 ms
+[ckpt] CKPTPROBE tgt=55.0 dft=6.7 spec=0.0 total=61.7 ms (tgt 41.5 MiB, dft 40.0 MiB, spec 0.0 MiB)
+0.23.342.341 I slot create_check: id  0 | task 8 | context checkpoint saved (6 of 32): pos_min = 711261, pos_max = 713319, n_tokens = 713320, size = 81.485 MiB, save = 61.73 ms
+0.23.384.223 I slot print_timing: id  0 | task 8 | prompt eval time =     312.82 ms /    16 tokens (   19.55 ms per token,    51.15 tokens per second)
+0.23.384.226 I slot print_timing: id  0 | task 8 |        eval time =       0.00 ms /     1 tokens (    0.00 ms per token,     0.00 tokens per second)
+0.23.384.227 I slot print_timing: id  0 | task 8 |       total time =     312.82 ms /    17 tokens
+0.23.384.228 I slot print_timing: id  0 | task 8 |    graphs reused =          2
+0.23.384.228 I slot print_timing: id  0 | task 8 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.23.399.533 I slot      release: id  0 | task 8 | stop processing: n_tokens = 713324, truncated = 0
+0.25.456.015 I srv        select: sticky-guard: task 11 shares opening tokens with slot 1 only, taking the idle slot with the smallest residue
+0.25.456.023 I slot       select: id  2 | task -1 | selected by sticky-guard, n_tokens = 0, t_last = -1
+0.25.456.095 I slot launch_slot_: id  2 | task 11 | processing task, is_child = 0
+0.25.456.113 I srv    operator(): [kv-reserve] slot 2 task 11 admitted: projected 286 / pool 1258496
+[ckpt] CKPTPROBE tgt=8.7 dft=1.3 spec=0.0 total=10.0 ms (tgt 3.0 MiB, dft 2.9 MiB, spec 0.0 MiB)
+0.25.517.952 I slot create_check: id  2 | task 11 | context checkpoint saved (1 of 32): pos_min = 0, pos_max = 145, n_tokens = 146, size = 5.810 MiB, save = 10.03 ms
+[ckpt] CKPTPROBE tgt=10.2 dft=1.5 spec=0.0 total=11.6 ms (tgt 3.3 MiB, dft 3.2 MiB, spec 0.0 MiB)
+0.25.555.700 I slot create_check: id  2 | task 11 | context checkpoint saved (2 of 32): pos_min = 0, pos_max = 161, n_tokens = 162, size = 6.447 MiB, save = 11.66 ms
+0.26.037.282 I slot print_timing: id  2 | task 11 | prompt eval time =     124.47 ms /   166 tokens (    0.75 ms per token,  1333.69 tokens per second)
+0.26.037.286 I slot print_timing: id  2 | task 11 |        eval time =     456.69 ms /   120 tokens (    3.84 ms per token,   260.57 tokens per second)
+0.26.037.286 I slot print_timing: id  2 | task 11 |       total time =     581.16 ms /   286 tokens
+0.26.037.287 I slot print_timing: id  2 | task 11 |    graphs reused =         22
+0.26.037.287 I slot print_timing: id  2 | task 11 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.26.037.293 I slot print_timing: id  2 | task 11 | draft acceptance = 0.29091 (   96 accepted /   330 generated), mean len =  5.36
+0.26.037.332 I slot      release: id  2 | task 11 | stop processing: n_tokens = 285, truncated = 0
+1.21.768.220 I srv    operator(): operator(): cleaning up before exit...
+[ckpt] PROMPTSAVE slot=0 n_tokens=713324 alloc=1.9 ms get-tgt=908.7 ms (4860.6 MiB) get-dft=26.7 ms (48.2 MiB) total=1001.9 ms
+1.22.773.532 I slot flush_prompt: id  0 | task -1 | flush: 713324 prompt tokens -> cached
+[ckpt] PROMPTSAVE slot=1 n_tokens=63 alloc=0.1 ms get-tgt=13.5 ms (1.7 MiB) get-dft=2.2 ms (1.2 MiB) total=18.0 ms
+1.22.791.567 I slot flush_prompt: id  1 | task -1 | flush: 63 prompt tokens -> cached
+[ckpt] PROMPTSAVE slot=2 n_tokens=285 alloc=0.0 ms get-tgt=63.2 ms (7.7 MiB) get-dft=3.5 ms (5.6 MiB) total=69.0 ms
+1.22.860.627 I slot flush_prompt: id  2 | task -1 | flush: 285 prompt tokens -> cached
+1.26.526.350 I srv          save: saved prompt with 713324 tokens to disk, 5074.396 MiB, '7c1c05c23790afe7-570543f37ac8a5a33643fdc75d9fba9c.cache'
+1.26.526.366 W srv  flush_to_dis:  - flush: state with 63 tokens was NOT saved to disk
+1.26.526.368 W srv  flush_to_dis:  - flush: state with 285 tokens was NOT saved to disk
+1.26.526.370 I srv  flush_to_dis: flush: 1/3 prompt states (713324 tokens) are on disk

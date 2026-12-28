@@ -1,0 +1,26 @@
+tokens_full: 713308
+alien_a: 18 tokens [589, 15040, 16814, 393, 42178, 8080, 536, 917, 446, 81217, 517, 262]
+alien_b: 16 tokens [368, 592, 1085, 4243, 17705, 24, 1780, 373, 290, 3081, 13829, 323]
+K = 30 (tokens[K] = 8048, alien_a[0] = 589)
+
+=== R1 整段缓存 token 原样发（期望盘恢复） ===
+[R1] wall=4.485s prompt_n=1 prompt_ms=177.785 predicted_n=1 predicted_ms=0.001 prompt_tok/s=5.62477149365807 {'truncated': False}
+      content[:300] = 
+      rest = {"index": 0, "tokens": [], "id_slot": 0, "stop": true, "tokens_predicted": 1, "generation_settings": {"seed": 4294967295, "temperature": 0.0, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0, "top_k": 64, "top_p": 0.949999988079071, "min_p": 0.05000000074505806, "top_n_sigma": -1.0, "xtc_probability": 0.0, "xtc_threshold": 0.10000000149011612, "typical_p": 1.0, "repeat_last_n": 64, "repeat_penalty"
+
+=== R2 异源短请求（缓存开头 30 token + 另一句话，共 48 token）===
+[R2] wall=8.315s prompt_n=48 prompt_ms=323.083 predicted_n=16 predicted_ms=156.201 prompt_tok/s=148.56863406616873 {'truncated': False}
+      content[:300] =  The weather forecast for the day after tomorrow says it will be sunny with a light
+      rest = {"index": 0, "tokens": [], "id_slot": 0, "stop": true, "tokens_predicted": 16, "generation_settings": {"seed": 4294967295, "temperature": 0.0, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0, "top_k": 64, "top_p": 0.949999988079071, "min_p": 0.05000000074505806, "top_n_sigma": -1.0, "xtc_probability": 0.0, "xtc_threshold": 0.10000000149011612, "typical_p": 1.0, "repeat_last_n": 64, "repeat_penalty
+
+=== R3 同源续算（缓存整段 + 一句新话） ===
+[R3] wall=1.680s prompt_n=16 prompt_ms=274.209 predicted_n=1 predicted_ms=0.001 prompt_tok/s=58.349653001907306 {'truncated': False}
+      content[:300] = 
+      rest = {"index": 0, "tokens": [], "id_slot": 1, "stop": true, "tokens_predicted": 1, "generation_settings": {"seed": 4294967295, "temperature": 0.0, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0, "top_k": 64, "top_p": 0.949999988079071, "min_p": 0.05000000074505806, "top_n_sigma": -1.0, "xtc_probability": 0.0, "xtc_threshold": 0.10000000149011612, "typical_p": 1.0, "repeat_last_n": 64, "repeat_penalty"
+
+=== R4 chat 冒烟 ===
+[R4] wall=2.357s finish=length usage={'completion_tokens': 120, 'prompt_tokens': 166, 'total_tokens': 286, 'prompt_tokens_details': {'cached_tokens': 0}}
+      content = 
+      reasoning[:200] = 用一句话说明什么是投机解码（speculative decoding）。\n\nWe need to answer in one sentence what is speculative decoding.\n\nUser Chinese: 用一句话说明什么是投机解码（speculative decoding）。\n\nWe need to respond in one sentence. Pro
+
+DONE tag=noguardB2
