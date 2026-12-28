@@ -1,103 +1,50 @@
-# llama.cpp
+# Muse Glimmer Engine — Muse Glimmer 1.5 专用推理加速引擎
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+基于 llama.cpp 的 fork，为 **Muse Glimmer 1.5 30B**（交错滑动窗口注意力 ISWA + DFlash-2 投机解码）在 **2× RTX 4090（张量并行 TP2）** 上做的专用加速与生产化改造。当前分支 `master` 即生产现役版本。
 
-<div align="center">
+## 实测性能
 
-<b>LLM inference in C/C++</b>
+生产配置：2× RTX 4090 24G，TP2，INT4-Q4_K 权重，KV q8_0，DFlash-2 投机解码，统一 KV 池 146 万 cell。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+| 场景 | 实测 | 说明 |
+|---|---|---|
+| Prefill（冷跑） | **3,655 tok/s** | 200K token prompt 全量计算 |
+| Prefill（会话增量续写） | 1,942 tok/s | 47 万 token 会话续写，只算新增的 1.5 万 token |
+| Decode（长输出） | **289 tok/s** | 单请求连续生成 2.1 万 token（生产日志实测） |
+| Decode（50 万上下文） | 173–191 tok/s | 大上下文场景（优化后） |
+| 同会话续写 | **只算新增 token** | 47 万 token 会话下一轮仅计算 724 个新 token（zero-copy 原地续算） |
+| 重启恢复 | 47 万 token / 7.6 s | 盘缓存直接恢复，含 1.5 万增量 prefill，零重算 |
+| 全命中首字延迟 | ~1.5 s | 前缀全命中后的 TTFT（250K 上下文） |
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+任何情况下不做全量重算是本引擎的硬性设计约束：换槽、缓存淘汰、重启恢复三条路径都保证「没变的块复用、放不下就等待或先归档再驱逐」。
 
-</div>
+## 关键优化（相对上游 llama.cpp）
 
-## Description
+- **no-recompute 等待制**：池满/抢占/恢复失败的路径一律等待或先归档再驱逐，杜绝全量重算兜底
+- **zero-copy 槽复用**：同前缀请求原地续算；跨会话借用前先把残留归档到盘缓存
+- **M33 短请求守卫**：异源小请求不再误借带大残留的槽（开工延迟 8.3 s → 0.27 s）
+- **M34 稳定盘缓存签名**：签名只依赖影响 KV 数值的配置（模型/KV 类型/rope 等），引擎代码升级不再作废盘缓存；历史签名通过白名单继续可读
+- **M35 盘缓存条目选择**：公共前缀相同时取更短条目——滑动窗口模型下「缓存条目比请求长」会物理缺 KV 而全量重算（实测 301 s → 4.5 s）
+- **M28 归档/恢复提速**：窄行 KV 整块传输 + 状态缓冲大页（借时归档 3.3 s → 0.32 s）
+- M22 compute 预热、M25 设备端 attention mask、M31 草稿注入流水（DRAFTOPT）
+- ISWA 双池 KV 管理（13 全注意力层全量池 + 39 滑动窗口层窗口池）、统一 KV 池按真实容量准入（backfill / kv-reserve 门）
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+## 分支导航
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+- `master` — 生产现役版本（与生产二进制 manifest 的 commit 一致）
+- `prod-config` — 生产参数配置（env.sh 唯一配置源）与启动/构建/部署脚本（ctl.sh / build.sh / deploy.sh）、测试工具与实测取证
+- `tp2-*` — 各优化方向的历史实验分支；`no-recompute` 为早期独立实现
 
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
+## 生产部署
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+# 唯一入口（详见 prod-config 分支）
+bash build.sh            # 构建 + 自检（NCCL/功能符号/开关名单/库路径）
+bash ctl.sh start        # 启动（优雅停止：bash ctl.sh stop，会自动落盘全部会话）
+bash ctl.sh verify       # 核验运行实例与 env.sh 逐项一致
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+配置写在 `env.sh`（唯一配置源），包括：上下文池大小、投机解码树参数、归档/守卫/回填等全部开关，每个开关注明来历与回滚方法。
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
-```
-
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
-
-## Documentation
-
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+---
+上游 llama.cpp 的说明见其[官方仓库](https://github.com/ggml-org/llama.cpp)。本 fork 的任务实证与决策记录见 `prod-config` 分支的 `REQUIREMENTS-TP2.md`。
