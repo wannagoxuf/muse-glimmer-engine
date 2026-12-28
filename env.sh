@@ -85,6 +85,7 @@ export GLIMMER_ARCHIVE_SKIP_TAIL=64                  # M27 判定同源的容差
 export GLIMMER_META_NARROW_ROWS=1                    # M28 KV 窄行整块传输（归档 3.3s→0.32s）
 export GLIMMER_STATE_HUGEPAGE=1                      # M28 归档/checkpoint 缓冲申请大页（checkpoint 127→45ms）
 export GLIMMER_RESTORE_EVICT=1                       # 恢复放不下时逐槽驱逐空闲槽
+export GLIMMER_RESTORE_HOT_GUARD_MS=45000               # M38 热会话守卫：有任务在跑时恢复驱逐链不踢 45s 内活跃过的槽（defer 等待制接住，释放后重试；0=回退旧行为，12-28 互挤修复）
 export GLIMMER_IDLE_HOT_MS=300000                    # 最近 5 分钟用过的会话视为热会话，驱逐时最后才动
 # ---- 12-27 上线（M33/M34，代码默认即开，这里显式写出）----
 export GLIMMER_STICKY_GUARD=1                        # M33 短请求守卫：只沾了开头几十个 token 的请求不借带大残留的槽，去残留最小的空闲槽；回滚设 0
