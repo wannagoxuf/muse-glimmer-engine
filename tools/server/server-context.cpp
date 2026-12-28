@@ -2537,19 +2537,36 @@ private:
 
         const int64_t now_us = ggml_time_us();
 
-        // find LRU victim among unprotected, non-processing, non-target idle slots with residue.
-        // NOTE: unlike the admission path (evict_idle_for_admission), this does NOT skip hot
-        // sessions. A restore is a hard requirement: the session being restored would otherwise
-        // fall back to a 150-270 s full recompute. In the rotating-workload case the other slots
-        // were all used minutes ago, so a hot-session guard would protect every candidate and the
-        // restore would fail exactly when it is needed most. Evicted slots keep their archive
-        // (prompt_save below), so nothing is lost, and eviction is LRU, so the
-        // least-recently-used session is evicted first.
+        // find the LRU victim among unprotected, non-processing, non-target idle slots with residue.
+        // [M38 hot guard] since 12-26 this path deliberately skipped hot sessions ("a restore is a
+        // hard requirement"). The 12-28 four-session incident (four rotating ~600k-token sessions
+        // over a 1460k-cell pool) proved that wrong: with another task running, kicking a
+        // just-finished session (t_last 25 ms) makes it return and kick the next one - a kick-chain
+        // paying a ~50 s archive per round while clients time out and cancel queued tasks. When a
+        // task is running, a slot active within the guard window is therefore protected and the
+        // restore defers instead: the caller retries it on the next slot release, when nothing runs
+        // and force (ignore_protection) lifts this guard along with the sticky protection. With
+        // nothing running the guard must yield - every residue is about to be archived anyway, and
+        // keeping it would starve restores exactly when they are cheapest.
+        static const int64_t hot_guard_ms = [] {
+            const char * v = getenv("GLIMMER_RESTORE_HOT_GUARD_MS");
+            return v == nullptr ? (int64_t) 45000 : atoll(v);
+        }();
+
+        bool any_busy = false;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].is_processing()) { any_busy = true; break; }
+        }
+
         server_slot * victim = nullptr;
         int64_t victim_t_last = INT64_MAX;
         for (size_t i = 0; i < slots.size(); ++i) {
             auto & s = slots[i];
             if (s.id == id_slot_keep || protected_slot[i] || s.is_processing() || s.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            if (hot_guard_ms > 0 && !ignore_protection && any_busy &&
+                    now_us - s.t_last_used < hot_guard_ms * 1000) {
                 continue;
             }
             if (s.t_last_used < victim_t_last) {
@@ -2559,12 +2576,14 @@ private:
         }
         if (victim == nullptr) {
             // [no-recompute] diagnostic: show exactly why no slot is evictable
-            SRV_WRN("[kv-evict-restore] no victim: keep=%d, deferred=%zu, slots:", id_slot_keep,
-                    queue_tasks.queue_tasks_deferred_size());
+            SRV_WRN("[kv-evict-restore] no victim: keep=%d, deferred=%zu, hot_guard=%lld ms, busy=%d, slots:", id_slot_keep,
+                    queue_tasks.queue_tasks_deferred_size(), (long long) hot_guard_ms, any_busy ? 1 : 0);
             for (size_t i = 0; i < slots.size(); ++i) {
-                SRV_WRN("[kv-evict-restore]   slot %d: prot=%d proc=%d n_tok=%d",
+                SRV_WRN("[kv-evict-restore]   slot %d: prot=%d proc=%d hot=%d n_tok=%d t_last=%lld ms ago",
                         slots[i].id, protected_slot[i] ? 1 : 0, slots[i].is_processing() ? 1 : 0,
-                        slots[i].prompt.n_tokens());
+                        (hot_guard_ms > 0 && now_us - slots[i].t_last_used < hot_guard_ms * 1000) ? 1 : 0,
+                        slots[i].prompt.n_tokens(),
+                        (long long) ((now_us - slots[i].t_last_used) / 1000));
             }
             return 0;
         }
