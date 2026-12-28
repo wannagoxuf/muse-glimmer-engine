@@ -1,0 +1,25 @@
+[19:26:29] === 场景开始 GUARD_MS=45000 tag=guard-on3b ===
+[19:26:43] --- A r0 冷跑 ---
+[19:27:40] A r0 done: {"index":0,"content":" bravo kilo bravo kilo bravo kilo brav
+[19:27:40] --- B r0 冷跑 ---
+[19:28:39] B r0 done: {"index":0,"content":" kilo foxtrot oscar kilo mike victor c
+[19:28:39] --- C r0 冷跑（触发 admission 驱逐 A）---
+[19:29:37] C r0 done: {"index":0,"content":" kilo foxtrot kilo kilo kilo kilo kilo
+[19:29:37] --- B r1 后台（n_predict=8000 + ignore_eos 拉长 decode，制造 busy=1）---
+[19:29:38] B r1 confirmed processing; sending A r1
+[19:29:38] --- A r1 前台（restore ~22 万 cell，撞上 busy=1 + C 热槽）---
+[19:31:07] B r1 done: {"index":0,"content":"\n</parameter>\n</function><|start|>as
+[19:31:07] A r1 done: {"index":0,"content":"\n</parameter>\n</function>","tokens":
+[19:31:12] === 断言（对 /D/home/wannago/work/tmp-m33/test-guard-on3b.log）===
+T1 no-victim(hot_guard=45000,busy=1) 次数: 1
+T2 kv-evict-restore 驱逐 1 次:
+    4.34.925.220 I srv  evict_one_id: [kv-evict-restore] slot 2 archived 216899 tokens (1549.3 MiB) to free cells for restore (LRU, t_last 87958 ms ago)
+T3 cancel task 次数: 0
+T4 >=10万 token prompt eval（全量重算取证）: 0 次
+T5 restore 失败(defer 前兆): 2 次 / force-restore 成功: 0 次
+  [PASS] T1 守卫生效(busy=1 时 no-victim)
+  [PASS] T3 无 cancel 风暴
+  [PASS] T4 无新增大冷跑
+  [PASS] T6 恢复最终成功
+=== 总判定: PASS ===
+[19:31:12] === 场景结束 tag=guard-on3b ===

@@ -1,0 +1,24 @@
+[20:02:58] === M33b 场景 POOL_MIB=10240 tag=pool-on ===
+[20:03:12] --- 三冷跑 r0 ---
+[20:04:09] A r0 done
+[20:05:07] B r0 done
+[20:06:06] C r0 done（admission 归档 A）
+[20:06:06] --- r1 轮转（restore 驱逐归档链）---
+[20:06:08] A r1 done（归档 C 残留）
+[20:06:11] B r1 done（归档 A 残留）
+[20:06:13] C r1 done（归档 B 残留）
+[20:06:19] === PROMPTSAVE 分段计时（/D/home/wannago/work/tmp-m33/test-pool-on.log）===
+[ckpt] PROMPTSAVE slot=0 n_tokens=217397 alloc=113.0 ms get-tgt=290.8 ms (1510.1 MiB) get-dft=10.8 ms (42.5 MiB) total=424.8 ms
+[ckpt] PROMPTSAVE slot=1 n_tokens=217393 alloc=108.4 ms get-tgt=284.2 ms (1510.1 MiB) get-dft=10.2 ms (42.5 MiB) total=412.6 ms
+[ckpt] PROMPTSAVE slot=2 n_tokens=216899 alloc=3.0 ms get-tgt=300.6 ms (1506.8 MiB) get-dft=10.3 ms (42.5 MiB) total=324.0 ms
+[ckpt] PROMPTSAVE slot=3 n_tokens=220952 alloc=113.0 ms get-tgt=297.2 ms (1534.2 MiB) get-dft=10.6 ms (42.6 MiB) total=431.1 ms
+[ckpt] PROMPTSAVE slot=0 n_tokens=220922 alloc=112.4 ms get-tgt=303.5 ms (1534.0 MiB) get-dft=10.5 ms (42.6 MiB) total=436.7 ms
+[ckpt] PROMPTSAVE slot=1 n_tokens=220427 alloc=112.9 ms get-tgt=325.8 ms (1530.6 MiB) get-dft=10.3 ms (42.5 MiB) total=459.3 ms
+[20:06:19] === archived 事件（时间戳差可算耗时）===
+3.01.588.294 I srv  try_clear_id: archived slot 0 (217397 tokens) to the prompt cache before purging its KV cells
+3.06.831.524 I srv  evict_one_id: [kv-evict-restore] slot 1 archived 217393 tokens (1552.6 MiB) to free cells for restore (LRU, t_last 58341 ms ago)
+3.09.367.015 I srv  evict_one_id: [kv-evict-restore] slot 2 archived 216899 tokens (1549.3 MiB) to free cells for restore (LRU, t_last 2894 ms ago)
+3.12.047.897 I srv  evict_one_id: [kv-evict-restore] slot 3 archived 220952 tokens (1576.7 MiB) to free cells for restore (LRU, t_last 2842 ms ago)
+[20:06:19] === E 级检查 ===
+3
+[20:06:19] === 场景结束 tag=pool-on ===
